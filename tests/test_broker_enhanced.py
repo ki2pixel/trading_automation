@@ -12,6 +12,8 @@ from backtest_engine.broker import (
     BoundaryExitRule,
     LadderExitRule,
     SequentialLadderExitRule,
+    TrailingStopExitRule,
+    SafetyStopExitRule,
     ExitOrchestrator
 )
 
@@ -318,3 +320,69 @@ def test_same_bar_exit_guard():
     action_next = broker.evaluate_exits(next_bar)
     assert action_next is not None
     assert broker.position.is_flat is True
+
+
+def test_trailing_stop_state_leaks_across_positions():
+    # Given: une règle de trailing stop dont le pic est armé sur une première position
+    broker = BrokerSimulator()
+    rule = TrailingStopExitRule(broker, trail_profit_pct=0.5, trail_loss_pct=0.5)
+    orchestrator = ExitOrchestrator([rule])
+    broker.exit_orchestrator = orchestrator
+
+    broker.fill_order(Order("entry", "buy", 10.0), pd.Timestamp("2024-01-01 10:00"), 100.0)
+    assert broker.evaluate_exits({"timestamp": pd.Timestamp("2024-01-01 10:05"), "close": 100.7}) is None
+    assert rule.high_water_mark == pytest.approx(0.7, abs=0.001)
+    broker.fill_order(Order("exit", "sell", 10.0), pd.Timestamp("2024-01-01 10:10"), 100.7)
+    assert broker.position.is_flat is True
+
+    # When: une nouvelle position est ouverte au même prix et évaluée une seule fois
+    broker.fill_order(Order("entry", "buy", 10.0), pd.Timestamp("2024-01-01 11:00"), 100.0)
+    action = broker.evaluate_exits({"timestamp": pd.Timestamp("2024-01-01 11:05"), "close": 100.0})
+
+    # Then: le pic hérité de la position précédente déclenche une sortie immédiate
+    assert action is not None
+    assert action.rule_name == "TrailingStopExitRule"
+
+
+def test_trailing_stop_reset_clears_inherited_peak():
+    # Given: une règle de trailing stop dont le pic est armé, puis réinitialisée
+    broker = BrokerSimulator()
+    rule = TrailingStopExitRule(broker, trail_profit_pct=0.5, trail_loss_pct=0.5)
+    orchestrator = ExitOrchestrator([rule])
+    broker.exit_orchestrator = orchestrator
+
+    broker.fill_order(Order("entry", "buy", 10.0), pd.Timestamp("2024-01-01 10:00"), 100.0)
+    broker.evaluate_exits({"timestamp": pd.Timestamp("2024-01-01 10:05"), "close": 100.7})
+    broker.fill_order(Order("exit", "sell", 10.0), pd.Timestamp("2024-01-01 10:10"), 100.7)
+
+    # When: le contrat de réinitialisation est invoqué avant la nouvelle position
+    orchestrator.reset()
+    broker.fill_order(Order("entry", "buy", 10.0), pd.Timestamp("2024-01-01 11:00"), 100.0)
+    action = broker.evaluate_exits({"timestamp": pd.Timestamp("2024-01-01 11:05"), "close": 100.0})
+
+    # Then: aucune sortie, la nouvelle position démarre sans pic hérité
+    assert action is None
+    assert rule.high_water_mark is None
+    assert broker.position.signed_quantity == 10.0
+
+
+def test_safety_stop_bar_counter_resets_between_positions():
+    # Given: un stop de sécurité "max bars" à 2 bougies
+    broker = BrokerSimulator()
+    rule = SafetyStopExitRule(broker, applies_to="Both", mode="Max bars only", max_bars=2)
+    orchestrator = ExitOrchestrator([rule])
+    broker.exit_orchestrator = orchestrator
+
+    broker.fill_order(Order("entry", "buy", 10.0), pd.Timestamp("2024-01-01 10:00"), 100.0)
+    assert broker.evaluate_exits({"timestamp": pd.Timestamp("2024-01-01 10:05"), "close": 100.0}) is None
+    assert rule.bars_in_trade == 1
+    broker.fill_order(Order("exit", "sell", 10.0), pd.Timestamp("2024-01-01 10:10"), 100.0)
+
+    # When: une nouvelle position est ouverte après réinitialisation
+    orchestrator.reset()
+    broker.fill_order(Order("entry", "buy", 10.0), pd.Timestamp("2024-01-01 11:00"), 100.0)
+    action = broker.evaluate_exits({"timestamp": pd.Timestamp("2024-01-01 11:05"), "close": 100.0})
+
+    # Then: le compteur repart de zéro et le seuil de 2 bougies n'est pas atteint
+    assert rule.bars_in_trade == 1
+    assert action is None

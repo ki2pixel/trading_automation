@@ -9,6 +9,39 @@ from backtest_engine.live.utils import is_market_open
 
 logger = logging.getLogger("papertrader")
 
+#: Rétention (heures) du journal d'évaluations `paper_evaluations` (Anti-Bloat).
+EVAL_RETENTION_HOURS_ENV = "PAPER_EVAL_RETENTION_HOURS"
+DEFAULT_EVAL_RETENTION_HOURS = 168
+
+
+def resolve_eval_retention_hours() -> int:
+    """Résout la rétention du journal d'évaluations depuis l'environnement.
+
+    Raises:
+        ValueError: valeur non entière ou inférieure à une heure. L'erreur est
+            volontairement explicite : aucune rétention par défaut silencieuse
+            ne doit masquer une configuration erronée.
+    """
+    raw = os.getenv(EVAL_RETENTION_HOURS_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_EVAL_RETENTION_HOURS
+    try:
+        hours = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{EVAL_RETENTION_HOURS_ENV} must be an integer, got {raw!r}") from exc
+    if hours < 1:
+        raise ValueError(f"{EVAL_RETENTION_HOURS_ENV} must be >= 1, got {hours}")
+    return hours
+
+
+def purge_old_evaluations(conn) -> None:
+    """Purge les évaluations au-delà de la rétention configurée."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM paper_evaluations WHERE timestamp < NOW() - make_interval(hours => %s)",
+            (resolve_eval_retention_hours(),),
+        )
+
 
 from backtest_engine.live.utils import get_eurusd_rate
 
@@ -150,8 +183,7 @@ class PaperTradingEngine:
                     # 2. Evaluate active strategies and execute signals
                     self.executor.evaluate_and_execute_strategies(conn)
                     # 3. Clean up old evaluations (Anti-Bloat)
-                    with conn.cursor() as cur:
-                        cur.execute("DELETE FROM paper_evaluations WHERE timestamp < NOW() - INTERVAL '48 hours'")
+                    purge_old_evaluations(conn)
                     conn.commit()
                     # 4. Run conversion pipeline (Live mode only)
                     if os.getenv("BYBIT_CONVERSION_ENABLED", "false").lower() == "true":
@@ -228,8 +260,7 @@ class PaperTradingEngine:
         from backtest_engine.live.connection import get_db_connection
         with get_db_connection() as conn:
             self.executor.update_portfolio_nav(conn)
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM paper_evaluations WHERE timestamp < NOW() - INTERVAL '48 hours'")
+            purge_old_evaluations(conn)
             conn.commit()
         logger.debug("[PaperTrader] Fast cycle (NAV) completed.")
 

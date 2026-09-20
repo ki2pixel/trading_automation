@@ -329,3 +329,43 @@ class TestDBSetupMigration:
         finally:
             with self.conn.cursor() as cur:
                 cur.execute(f"DROP SCHEMA {schema_name} CASCADE")
+
+    def test_v4_migration_adds_exit_reason_column(self):
+        # Given: un schéma vierge sur lequel init_db est exécuté deux fois
+        schema_name = get_random_schema_name()
+        with self.conn.cursor() as cur:
+            cur.execute(f"CREATE SCHEMA {schema_name}")
+
+        test_db_url = self.get_test_db_url(schema_name)
+
+        try:
+            with patch.dict(os.environ, {"DATABASE_URL": test_db_url}):
+                with patch("backtest_engine.live.paper_trading.db_setup.DATABASE_URL", test_db_url):
+                    from backtest_engine.live.paper_trading.db_setup import init_db
+                    init_db()
+                    # When: la migration est rejouée (idempotence)
+                    self.conn_module._db_pool = None
+                    init_db()
+
+            # Then: la colonne exit_reason existe et une seule ligne de version 4 est enregistrée
+            with psycopg2.connect(test_db_url) as conn:
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    cur.execute("""
+                        SELECT data_type, character_maximum_length, is_nullable
+                        FROM information_schema.columns
+                        WHERE table_schema = %s
+                          AND table_name = 'paper_transactions'
+                          AND column_name = 'exit_reason'
+                    """, (schema_name,))
+                    column = cur.fetchone()
+                    assert column is not None
+                    assert column['data_type'] == 'character varying'
+                    assert column['character_maximum_length'] == 255
+                    assert column['is_nullable'] == 'YES'
+
+                    cur.execute("SELECT COUNT(*) AS count FROM schema_version WHERE version = 4")
+                    assert cur.fetchone()['count'] == 1
+
+        finally:
+            with self.conn.cursor() as cur:
+                cur.execute(f"DROP SCHEMA {schema_name} CASCADE")

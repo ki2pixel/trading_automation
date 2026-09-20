@@ -19,6 +19,21 @@ from backtest_engine.live.paper_trading.execution_guards import (
 )
 
 
+@pytest.fixture(autouse=True)
+def reset_prev_close_cache():
+    """Isole le cache module-level du close de veille entre les tests.
+
+    Le cache est un état de production partagé : sans purge, un cas de test
+    conditionne les suivants (le couple (asset, jour) étant identique lorsque
+    l'actif n'est pas précisé).
+    """
+    from backtest_engine.live.paper_trading import execution_guards
+
+    execution_guards._prev_close_cache.clear()
+    yield
+    execution_guards._prev_close_cache.clear()
+
+
 def make_df_1m(days: int = 3) -> pd.DataFrame:
     """Factory: 1m OHLC data for `days` full days ending yesterday (UTC)."""
     now = datetime.now(timezone.utc)
@@ -57,6 +72,52 @@ class TestPreviousDayClose:
         df = pd.DataFrame({"close": [100.0] * 60}, index=idx)
         # When/Then: no previous day → None
         assert compute_previous_day_close(df, now) is None
+
+    def test_missing_previous_day_is_not_cached(self):
+        # Given: un DataFrame vide (aucun close de veille) puis un DataFrame valide,
+        # pour le même couple actif/jour
+        now = datetime.now(timezone.utc)
+        asset = "cache_regression_asset"
+
+        # When: le premier appel ne trouve aucun close, le second dispose des données
+        first = compute_previous_day_close(pd.DataFrame(), now, asset=asset)
+        second = compute_previous_day_close(make_df_1m(days=3), now, asset=asset)
+
+        # Then: l'absence n'est pas mémorisée et le close est bien retourné ensuite
+        assert first is None
+        assert second is not None
+        assert isinstance(second, Decimal)
+
+    def test_returns_none_when_close_column_absent(self):
+        # Given: un DataFrame dépourvu de colonne 'close'
+        idx = pd.date_range("2026-01-01", periods=10, freq="1min", tz="UTC")
+        df = pd.DataFrame({"open": [100.0] * 10}, index=idx)
+
+        # When / Then: aucune exception, None retourné
+        result = compute_previous_day_close(df, datetime.now(timezone.utc), asset="guard_no_close")
+        assert result is None
+
+    def test_returns_none_when_all_closes_are_nan(self):
+        # Given: un historique dont tous les closes sont NaN
+        now = datetime.now(timezone.utc)
+        idx = pd.date_range(end=now, periods=60, freq="1min", tz="UTC")
+        df = pd.DataFrame({"close": [float("nan")] * 60}, index=idx)
+
+        # When / Then: la série quotidienne est vide après dropna
+        assert compute_previous_day_close(df, now, asset="guard_nan") is None
+
+    def test_stale_cache_entries_are_evicted(self):
+        # Given: une entrée en cache datée de la veille
+        from backtest_engine.live.paper_trading import execution_guards
+
+        yesterday = datetime.now(timezone.utc) - timedelta(days=1)
+        execution_guards._prev_close_cache[("guard_stale", yesterday.date())] = Decimal("42")
+
+        # When: un appel du jour déclenche le nettoyage
+        compute_previous_day_close(pd.DataFrame(), datetime.now(timezone.utc), asset="guard_stale")
+
+        # Then: l'entrée périmée est supprimée du cache
+        assert ("guard_stale", yesterday.date()) not in execution_guards._prev_close_cache
 
     def test_returns_previous_day_close(self):
         # Given: 3 days of 1m data

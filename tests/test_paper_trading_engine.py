@@ -2,7 +2,11 @@ from unittest.mock import patch, MagicMock, AsyncMock
 from fastapi.testclient import TestClient
 from decimal import Decimal
 
-from backtest_engine.live.paper_trading.engine import PaperTradingEngine
+from backtest_engine.live.paper_trading.engine import (
+    PaperTradingEngine,
+    purge_old_evaluations,
+    resolve_eval_retention_hours,
+)
 from backtest_engine.live.paper_trading.api import router
 
 # Setup dummy FastAPI app for testing API
@@ -759,6 +763,53 @@ class TestPaperTradingEngine:
         params_by_source = {c[1][1]: c[1][0] for c in update_calls}
         assert params_by_source["trading212"] == Decimal("1000.0")
         assert params_by_source["bybit"] == Decimal("0")
+
+
+class TestEvalRetention:
+    def test_default_retention_is_seven_days(self, monkeypatch):
+        # Given: aucune variable d'environnement définie
+        monkeypatch.delenv("PAPER_EVAL_RETENTION_HOURS", raising=False)
+
+        # When / Then: la rétention par défaut de 7 jours s'applique
+        assert resolve_eval_retention_hours() == 168
+
+    def test_env_override_is_honoured(self, monkeypatch):
+        # Given: une rétention explicite de 336 heures
+        monkeypatch.setenv("PAPER_EVAL_RETENTION_HOURS", "336")
+
+        # When / Then: la valeur d'environnement prime sur le défaut
+        assert resolve_eval_retention_hours() == 336
+
+    def test_non_integer_retention_raises(self, monkeypatch):
+        # Given: une valeur non numérique
+        monkeypatch.setenv("PAPER_EVAL_RETENTION_HOURS", "sept-jours")
+
+        # When / Then: ValueError explicite, aucun repli silencieux
+        with pytest.raises(ValueError, match="must be an integer"):
+            resolve_eval_retention_hours()
+
+    def test_zero_retention_raises(self, monkeypatch):
+        # Given: une rétention nulle
+        monkeypatch.setenv("PAPER_EVAL_RETENTION_HOURS", "0")
+
+        # When / Then: ValueError explicite
+        with pytest.raises(ValueError, match="must be >= 1"):
+            resolve_eval_retention_hours()
+
+    def test_purge_uses_parameterized_interval(self, monkeypatch):
+        # Given: une rétention de 24 heures et une connexion simulée
+        monkeypatch.setenv("PAPER_EVAL_RETENTION_HOURS", "24")
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+
+        # When: purge des évaluations
+        purge_old_evaluations(conn)
+
+        # Then: la requête reste paramétrée et cible paper_evaluations
+        sql, params = cursor.execute.call_args[0]
+        assert "DELETE FROM paper_evaluations" in sql
+        assert "make_interval(hours => %s)" in sql
+        assert params == (24,)
 
 
 

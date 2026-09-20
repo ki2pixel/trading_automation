@@ -55,7 +55,7 @@ export const fetchTransactions = async () => {
         if (data.length === 0) {
             const tr = document.createElement('tr');
             const td = document.createElement('td');
-            td.colSpan = 7;
+            td.colSpan = 8;
             td.style.textAlign = 'center';
             td.style.color = 'var(--text-muted)';
             td.textContent = 'No recent transactions';
@@ -97,6 +97,10 @@ export const fetchTransactions = async () => {
                 const tdTotal = document.createElement('td');
                 tdTotal.textContent = formatAmountForAsset(tx.asset, tx.total_value);
                 tr.appendChild(tdTotal);
+
+                const tdExitReason = document.createElement('td');
+                tdExitReason.textContent = tx.exit_reason || '-';
+                tr.appendChild(tdExitReason);
                 
                 tbody.appendChild(tr);
             });

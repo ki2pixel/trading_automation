@@ -8,6 +8,7 @@ import pandas as pd
 
 from backtest_engine.live.paper_trading.signal_executor import SignalExecutor
 from backtest_engine.live.paper_trading.engine import get_eurusd_rate
+from backtest_engine.broker import ExitOrchestrator, TrailingStopExitRule, BrokerSimulator
 import backtest_engine.live.utils as utils
 
 
@@ -284,6 +285,37 @@ class TestSignalExecutor:
         assert float(balance_calls[0][0][1][1]) == 5000.0 # allocated added
         assert balance_calls[0][0][1][2] == "trading212"
 
+    def test_maybe_reset_exit_rules_is_idempotent_per_position(self):
+        # Given: un exécuteur et un broker portant une règle de sortie à état
+        executor = SignalExecutor(is_market_open_func=lambda x: True)
+        broker = BrokerSimulator()
+        rule = TrailingStopExitRule(broker, trail_profit_pct=0.5, trail_loss_pct=0.5)
+        broker.exit_orchestrator = ExitOrchestrator([rule])
+        rule.high_water_mark = 1.25
+        sim_key = ("momentum_based_zigzag", "nvo", "45m")
+
+        # When: deux appels pour la même position puis un appel pour une nouvelle position
+        first = executor._maybe_reset_exit_rules(sim_key, 101, broker)
+        second = executor._maybe_reset_exit_rules(sim_key, 101, broker)
+        third = executor._maybe_reset_exit_rules(sim_key, 102, broker)
+
+        # Then: une seule réinitialisation par changement de position
+        assert (first, second, third) == (True, False, True)
+        assert rule.high_water_mark is None
+
+    def test_maybe_reset_exit_rules_tolerates_broker_without_orchestrator(self):
+        # Given: un broker sans orchestrateur de sortie
+        executor = SignalExecutor(is_market_open_func=lambda x: True)
+        broker = MagicMock()
+        broker.exit_orchestrator = None
+
+        # When: détection d'une nouvelle position
+        reset_done = executor._maybe_reset_exit_rules(("s", "a", "1m"), 7, broker)
+
+        # Then: aucune exception et l'identifiant est mémorisé
+        assert reset_done is True
+        assert executor._exit_rule_position_ids[("s", "a", "1m")] == 7
+
     @patch.dict('os.environ', {"T212_PAPER_ROUTING_ENABLED": "false"})
     @patch('backtest_engine.live.connection.get_redis_client', return_value=None)
     @patch('backtest_engine.strategy_registry.StrategyRegistry.get')
@@ -366,6 +398,14 @@ class TestSignalExecutor:
         assert float(balance_calls[0][0][1][0]) == 1650.0 # net revenue added
         assert float(balance_calls[0][0][1][1]) == 1500.0 # entry cost deducted
         assert balance_calls[0][0][1][2] == "trading212"
+
+        # Verify the SELL transaction carries the exit motive (R-4)
+        sell_tx_calls = [
+            call for call in mock_cursor.execute.call_args_list
+            if "INSERT INTO paper_transactions" in call[0][0] and "'SELL'" in call[0][0]
+        ]
+        assert len(sell_tx_calls) == 1
+        assert sell_tx_calls[0][0][1][5] == "Strategy Exit Signal"
 
 
     @patch.dict('os.environ', {"T212_PAPER_ROUTING_ENABLED": "true"})

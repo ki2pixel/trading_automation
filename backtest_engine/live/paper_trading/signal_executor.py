@@ -76,6 +76,7 @@ class SignalExecutor:
         self._is_market_open_func: Optional[Callable[[str], bool]] = is_market_open_func
         self._last_eval_timestamps: Dict[int, Any] = {}
         self._broker_simulators: Dict[tuple, Any] = {}
+        self._exit_rule_position_ids: Dict[tuple, Any] = {}
         self._eval_buffer: list[tuple] = []  # A-02: batch evaluation inserts
         self._strategy_result_cache: Dict[tuple, tuple] = {}  # A-03: (asset, tf, bar_ts) -> (bar_ts, run_result)
         self._margin_simulator = None  # PT-18: cached UTAMarginSimulator
@@ -492,6 +493,27 @@ class SignalExecutor:
             return run_result, None
         except Exception as e:
             return None, e
+
+    def _maybe_reset_exit_rules(self, sim_key: tuple, position_id: Any, broker: Any) -> bool:
+        """Réinitialise les règles de sortie à état lors d'un changement de position.
+
+        Les règles à état (trailing stop, stop de sécurité, échelles) ne sont
+        évaluées qu'avec une position ouverte : leur mémoire n'est donc jamais
+        remise à zéro par le chemin « position à plat » et survivrait à la
+        clôture. L'identifiant de la position (``paper_positions.id``) sert de
+        frontière ; le broker et ses règles étant mis en cache par couple
+        (stratégie, actif, timeframe).
+
+        Returns:
+            True si une réinitialisation a été effectuée.
+        """
+        if self._exit_rule_position_ids.get(sim_key) == position_id:
+            return False
+        orchestrator = getattr(broker, "exit_orchestrator", None)
+        if orchestrator is not None:
+            orchestrator.reset()
+        self._exit_rule_position_ids[sim_key] = position_id
+        return True
 
     def evaluate_and_execute_strategies(self, conn: Any) -> None:
         """
@@ -1217,7 +1239,7 @@ class SignalExecutor:
                 if not trigger_exit:
                     from backtest_engine.broker import BrokerSimulator, BrokerConfig, Position as BrokerPosition
 
-                    sim_key = (strategy_name, asset.lower())
+                    sim_key = (strategy_name, asset.lower(), timeframe)
                     cached_broker = self._broker_simulators.get(sim_key)
 
                     # A-05: Reuse broker + exit orchestrator if already cached, only update dynamic fields
@@ -1278,6 +1300,7 @@ class SignalExecutor:
                         remaining_commission=0.0
                     )
                     broker.position = BrokerPosition(signed_quantity=float(qty), average_price=float(entry_price))
+                    self._maybe_reset_exit_rules(sim_key, pos_id, broker)
 
                     if exit_rules:
                         # A-05: ExitOrchestrator already set from cache (line 1073) or first creation
@@ -1462,9 +1485,9 @@ class SignalExecutor:
                             
                             # 3. Log transaction (log net revenue received in total_value)
                             cur.execute("""
-                                INSERT INTO paper_transactions (asset, strategy_name, action, qty, price, total_value, timestamp)
-                                VALUES (%s, %s, 'SELL', %s, %s, %s, CURRENT_TIMESTAMP)
-                            """, (asset, strategy_name, qty, current_price, net_revenue))
+                                INSERT INTO paper_transactions (asset, strategy_name, action, qty, price, total_value, exit_reason, timestamp)
+                                VALUES (%s, %s, 'SELL', %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                            """, (asset, strategy_name, qty, current_price, net_revenue, exit_reason))
                             
                         conn.commit()
                         # P1-FIX: Remove position from local state to prevent intra-cycle stale reads

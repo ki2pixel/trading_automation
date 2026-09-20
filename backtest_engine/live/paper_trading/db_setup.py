@@ -604,7 +604,8 @@ def init_db():
                         action VARCHAR(20) NOT NULL CHECK (UPPER(action) IN ('BUY', 'SELL')),
                         qty NUMERIC NOT NULL CHECK (qty > 0),
                         price NUMERIC NOT NULL CHECK (price > 0),
-                        total_value NUMERIC NOT NULL CHECK (total_value > 0)
+                        total_value NUMERIC NOT NULL CHECK (total_value > 0),
+                        exit_reason VARCHAR(255)
                     )
                 """)
 
@@ -935,6 +936,18 @@ def init_db():
                     cur.execute("""
                         INSERT INTO schema_version (version, description)
                         VALUES (3, 'opened_at ajouté à paper_positions pour le Minimum Holding Period (MHP).')
+                        ON CONFLICT (version) DO NOTHING;
+                    """)
+
+                # Check if Version 4 has been applied (exit_reason column)
+                cur.execute("SELECT EXISTS (SELECT 1 FROM schema_version WHERE version = 4)")
+                v4_applied = cur.fetchone()[0]
+
+                if not v4_applied:
+                    cur.execute("ALTER TABLE paper_transactions ADD COLUMN IF NOT EXISTS exit_reason VARCHAR(255)")
+                    cur.execute("""
+                        INSERT INTO schema_version (version, description)
+                        VALUES (4, 'exit_reason ajouté à paper_transactions pour la traçabilité des sorties.')
                         ON CONFLICT (version) DO NOTHING;
                     """)
 

@@ -243,26 +243,26 @@ async def get_transactions(limit: int = 50, offset: int = 0, cursor_timestamp: s
             if cursor_dt is not None and cursor_id is not None:
                 if asset:
                     rows = await conn.fetch(
-                        "SELECT id, timestamp, asset, strategy_name, action, qty, price, total_value "
+                        "SELECT id, timestamp, asset, strategy_name, action, qty, price, total_value, exit_reason "
                         "FROM paper_transactions WHERE (timestamp, id) < ($1, $2) AND LOWER(asset) = LOWER($3) ORDER BY timestamp DESC, id DESC LIMIT $4",
                         cursor_dt, cursor_id, asset, limit
                     )
                 else:
                     rows = await conn.fetch(
-                        "SELECT id, timestamp, asset, strategy_name, action, qty, price, total_value "
+                        "SELECT id, timestamp, asset, strategy_name, action, qty, price, total_value, exit_reason "
                         "FROM paper_transactions WHERE (timestamp, id) < ($1, $2) ORDER BY timestamp DESC, id DESC LIMIT $3",
                         cursor_dt, cursor_id, limit
                     )
             else:
                 if asset:
                     rows = await conn.fetch(
-                        "SELECT id, timestamp, asset, strategy_name, action, qty, price, total_value "
+                        "SELECT id, timestamp, asset, strategy_name, action, qty, price, total_value, exit_reason "
                         "FROM paper_transactions WHERE LOWER(asset) = LOWER($1) ORDER BY timestamp DESC, id DESC LIMIT $2 OFFSET $3",
                         asset, limit, offset
                     )
                 else:
                     rows = await conn.fetch(
-                        "SELECT id, timestamp, asset, strategy_name, action, qty, price, total_value "
+                        "SELECT id, timestamp, asset, strategy_name, action, qty, price, total_value, exit_reason "
                         "FROM paper_transactions ORDER BY timestamp DESC, id DESC LIMIT $1 OFFSET $2",
                         limit, offset
                     )
@@ -273,6 +273,7 @@ async def get_transactions(limit: int = 50, offset: int = 0, cursor_timestamp: s
                     "asset": r["asset"], "strategy_name": r["strategy_name"],
                     "action": r["action"], "qty": float(r["qty"]),
                     "price": float(r["price"]), "total_value": float(r["total_value"]),
+                    "exit_reason": r["exit_reason"],
                 } for r in rows
             ]
     except HTTPException:

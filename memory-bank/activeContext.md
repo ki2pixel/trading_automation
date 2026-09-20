@@ -3,6 +3,18 @@
 *Note: Les entrées antérieures sont archivées dans [activeContext_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/activeContext_archive_202608.md)*
 
 ## Focus Actuel
+- [2026-09-20 22:00:00] - **Phase 3-A livrée : sorties à une bougie corrigées et traçabilité rétablie** :
+  - **Effet immédiat en base** : trailing stops désactivés sur `NVO`, `randnleur`, `SAP` ; plafond statique `GMAB` à 400.00 €. Aucune position ouverte au moment du changement.
+  - **Correctifs de code en attente de déploiement** : `broker.py` (contrat `reset()`), `signal_executor.py` (`_maybe_reset_exit_rules`, clé de cache incluant le timeframe, `exit_reason` persisté), `execution_guards.py` (cache `None` supprimé), `engine.py` (rétention 168 h via `PAPER_EVAL_RETENTION_HOURS`), `api.py` + dashboard (exposition du motif de sortie).
+  - **Migration V4 déjà appliquée en production** : `paper_transactions.exit_reason` et ligne `schema_version` 4 ; le redéploiement n'aura donc aucune étape de schéma à rattraper.
+  - **Vérification à 48 h** : rejouer `python3 scripts/paper_trading_report.py` et vérifier l'effondrement de la tranche « ≤ 15 min », des durées ≥ 3 bougies hors SL/TP, et des `exit_reason` renseignés.
+  - **Vigilance ouverte** : la même fuite d'état (`SafetyStopExitRule.bars_in_trade`) existait dans le moteur vectoriel ; les setups certifiés en mode « max bars » (`pivot_retest`, `msl_trend`) méritent une re-validation WFA.
+- [2026-09-20 20:30:00] - **Point de Progression Phase 2 du Paper Trading Live (26/07/2026 au 19/09/2026)** :
+  - **Verdict** : 45 trades clôturés, PnL brut +3.28 €, PnL net simulé Bybit -23.72 €, Payoff 0.84 (contre 2.72 en Phase 1), en dépit d'un Win Rate en hausse à 57.78 %. Le couple rendement/risque s'est inversé.
+  - **Cause racine n°1 (sorties à une bougie, 18/45 trades ≤ 15 min)** : trailing stop armé en configuration vivante (`enable_trailing_stop: true`, paramètres par défaut 0.5 %/0.5 %), dont le plus-haut historique survit à la clôture de position. Chemin emprunté : `broker.py:296-330` appelé depuis `signal_executor.py:1223-1300` avec une position toujours ouverte.
+  - **Cause racine n°2 (5 setups silencieux)** : non attribuable faute de rétention (`paper_evaluations` purgée à 48 h). Deux mécanismes candidats documentés : plafond d'entrée statique figé par le cache `_prev_close_cache` (`GMAB` à 101.9 % de son plafond) et filtre ATR Gate actif par défaut.
+  - **Outillage de suivi créé** : `backtest_engine/live/paper_trading/reporting.py` (FIFO + KPIs en `Decimal`, 100 % couverture branche), `scripts/paper_trading_report.py` (rapport Markdown/JSON en lecture seule), `tests/test_paper_trading_reporting.py`.
+  - **Documentation** : `docs/live_and_paper_trading/paper_trading_progression.md` §3 (bilan, diagnostics C et D, économie des frais E, remédiations R-1 à R-6).
 - [2026-08-27 13:15:00] - **Fix VectorBT / Plotly 7 Incompatibilité `scattermapbox` (`momentum_based_zigzag`)** :
   - **Cause racine** : Sur Render, `requirements-live.txt` ne verrouillait pas `plotly`. Pip a résolu `plotly==7.0.0` (nouvelle release majeure) qui a supprimé les traces Mapbox (`scattermapbox`) au profit de Maplibre (`scattermap`). À l'import de `vectorbt` (déclenché par `momentum_based_zigzag`), `settings.register_templates()` chargeait `templates/dark.json` contenant `"scattermapbox"`, levant `Invalid property specified for object of type plotly.graph_objs.layout.template.Data: 'scattermapbox'`.
   - **Pinning Dépendances** : Verrouillage explicite `plotly>=6.0,<7` dans `requirements-live.txt` (aligné sur `requirements-backtest.txt`).
@@ -32,11 +44,14 @@
   - **Fichiers** : `signal_executor.py`, `db_setup.py`, `api.py`, `configs.js`, `style.css`. Tests : 10/11 + 13/14 passent (2 échecs pré-existants, zéro régression).
 
 ## Prochaines Étapes
-- Monitoring et observation de l'exécution live / Paper Trading.
-- Aucun bloquant.
+- Redéployer le moteur de Paper Trading pour activer R-1, R-4 et R-5 (la migration V4 est déjà en base).
+- Contrôle à 48 h : rejouer `python3 scripts/paper_trading_report.py` (durées de rétention, motifs de sortie renseignés).
+- Attribuer le silence des 5 setups champions sur une fenêtre de marché ouvert, désormais que la rétention des évaluations atteint 7 jours.
+- Arbitrer R-6 (plancher d'espérance) et la re-validation WFA des setups à base de safety stop.
 
 ## Bloquants / Problèmes Actuels
-- Aucun bloquant.
+- Correctifs R-1 / R-4 / R-5 non encore actifs en production tant que le redéploiement n'est pas effectué.
+- Aucun bloquant sur la base : configurations alignées et migration V4 appliquée.
 
 ## Résolutions Récentes
 - [2026-07-12 09:37:00] - Clôture des remédiations de l'audit Paper Trading (Phase 2 à Phase 4) :

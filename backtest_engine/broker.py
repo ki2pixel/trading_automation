@@ -128,6 +128,14 @@ class ExitRule(ABC):
     def evaluate(self, bar: dict, position: Position) -> ExitAction | None:
         pass
 
+    def reset(self) -> None:
+        """Réinitialise l'état interne pour une nouvelle position.
+
+        Contract: appelé par l'appelant lorsqu'une position distincte de la
+        précédente est détectée. Par défaut, la règle est sans état.
+        """
+        return None
+
 class TimeExitRule(ExitRule):
     def __init__(self, threshold_minutes: int, target_time: str | None = None):
         self.threshold_minutes = threshold_minutes
@@ -188,6 +196,9 @@ class LadderExitRule(ExitRule):
         self.steps = steps
         self.executed_steps = set()
 
+    def reset(self) -> None:
+        self.executed_steps.clear()
+
     def evaluate(self, bar: dict, position: Position) -> ExitAction | None:
         if position.is_flat:
             self.executed_steps.clear()
@@ -219,6 +230,9 @@ class SequentialLadderExitRule(ExitRule):
         self.takeprofit_step0 = takeprofit_step0
         self.takeprofit_step1 = takeprofit_step1
         self.takeprofit_ratio0 = takeprofit_ratio0
+        self.current_step = 0
+
+    def reset(self) -> None:
         self.current_step = 0
 
     def evaluate(self, bar: dict, position: Position) -> ExitAction | None:
@@ -300,6 +314,9 @@ class TrailingStopExitRule(ExitRule):
         self.trail_loss_pct = trail_loss_pct
         self.high_water_mark = None
 
+    def reset(self) -> None:
+        self.high_water_mark = None
+
     def evaluate(self, bar: dict, position: Position) -> ExitAction | None:
         if position.is_flat:
             self.high_water_mark = None
@@ -347,6 +364,9 @@ class SafetyStopExitRule(ExitRule):
         self.max_loss_cash = max_loss_cash
         self.max_loss_pct = max_loss_pct
         self.max_bars = max_bars
+        self.bars_in_trade = 0
+
+    def reset(self) -> None:
         self.bars_in_trade = 0
 
     def evaluate(self, bar: dict, position: Position) -> ExitAction | None:
@@ -421,6 +441,10 @@ class SafetyStopExitRule(ExitRule):
 class ExitOrchestrator:
     def __init__(self, rules: list[ExitRule]):
         self.rules = rules
+
+    def reset(self) -> None:
+        for rule in self.rules:
+            rule.reset()
 
     def evaluate(self, bar: dict, position: Position) -> ExitAction | None:
         actions = []

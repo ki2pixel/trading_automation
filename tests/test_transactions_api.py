@@ -24,7 +24,8 @@ class TestTransactionsEndpoint:
                 "action": "BUY",
                 "qty": 10.0,
                 "price": 100.0,
-                "total_value": 1000.0
+                "total_value": 1000.0,
+                "exit_reason": None
             }
         ]
         mock_conn.__aenter__ = AsyncMock(return_value=mock_conn)
@@ -43,6 +44,38 @@ class TestTransactionsEndpoint:
         assert isinstance(data, list)
         assert len(data) == 1
         assert data[0]["asset"] == "nvo"
+
+    @patch('backtest_engine.live.paper_trading.api._get_pool')
+    def test_tc_r4_n_02_get_transactions_exposes_exit_reason(self, mock_get_pool):
+        # Given: une transaction SELL porteuse d'un motif de sortie
+        mock_conn = AsyncMock()
+        mock_conn.fetch.return_value = [
+            {
+                "id": 42,
+                "timestamp": datetime(2026, 9, 18, 9, 46, 11),
+                "asset": "NVO",
+                "strategy_name": "momentum_based_zigzag",
+                "action": "SELL",
+                "qty": 7.96,
+                "price": 37.75,
+                "total_value": 300.58,
+                "exit_reason": "NetBracketExitRule: Net TP reached (11.9%)",
+            }
+        ]
+        mock_conn.__aenter__ = AsyncMock(return_value=mock_conn)
+        mock_conn.__aexit__ = AsyncMock(return_value=False)
+
+        mock_pool = AsyncMock()
+        mock_pool.acquire = MagicMock(return_value=mock_conn)
+        mock_get_pool.return_value = mock_pool
+
+        # When: consultation de l'historique des transactions
+        response = client.get("/api/transactions?asset=nvo")
+
+        # Then: le motif de sortie est exposé tel quel au dashboard
+        assert response.status_code == 200
+        data = response.json()
+        assert data[0]["exit_reason"] == "NetBracketExitRule: Net TP reached (11.9%)"
 
     @patch('backtest_engine.live.paper_trading.api._get_pool')
     def test_tc_tr_02_get_transactions_pagination_cursor_success(self, mock_get_pool):

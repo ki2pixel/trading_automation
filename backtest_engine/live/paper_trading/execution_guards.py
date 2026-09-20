@@ -37,8 +37,11 @@ def compute_previous_day_close(
     where the day is < date(now_utc).  Returns None when no such day exists
     (e.g. only intra-day data for a single day).
 
-    A-08: Results are cached per (asset, now_utc.date()) since the
-    previous-day close is constant within a calendar day.
+    A-08: seuls les closes effectivement calculés sont mémorisés par
+    ``(asset, now_utc.date())``. Une absence de close de veille n'est jamais
+    mise en cache : mémoriser ``None`` figerait le repli statique du plafond
+    d'entrée pour toute la journée, alors que la donnée peut devenir disponible
+    au cycle suivant.
     """
     today = now_utc.date()
     cache_key = (asset.lower(), today)
@@ -62,7 +65,8 @@ def compute_previous_day_close(
                 else:
                     result = Decimal(str(prev_days.iloc[-1]))
 
-    _prev_close_cache[cache_key] = result
+    if result is not None:
+        _prev_close_cache[cache_key] = result
     # Evict stale entries (previous days)
     stale = [k for k in _prev_close_cache if k[1] < today]
     for k in stale:
