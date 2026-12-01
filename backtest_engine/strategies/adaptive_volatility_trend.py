@@ -15,6 +15,21 @@ import pandas as pd
 from ..metrics import MetricsInput, compute_metrics
 from ..reports import BacktestRunResult
 from ..configuration import coerce_strategy_parameters, load_strategy_config
+from ._signal_contract import attach_canonical_signals
+
+
+# Legacy JSONB keys still present in `paper_strategy_configs` rows written
+# before the canonical parameter definitions were enforced. `avt_overrides_from_mapping`
+# used to drop them silently (`ignore_unknown=True`), which reset the certified
+# RSI / volume thresholds to their defaults. The mapping below is applied *before*
+# coercion; a canonical key already present always wins.
+AVT_LEGACY_PARAMETER_ALIASES: dict[str, str] = {
+    "use_rsi": "use_rsi_filter",
+    "rsi_OB": "rsi_overbought",
+    "rsi_OS": "rsi_oversold",
+    "use_vol": "use_volume_filter",
+}
+
 
 
 STRATEGY_FILE = (
@@ -74,10 +89,23 @@ class AVTConfigOverrides:
     fx_rate_provider: object | None = None
 
 
+def _normalize_legacy_parameter_keys(values: dict[str, object]) -> dict[str, object]:
+    """Translate legacy AVT JSONB keys to the canonical parameter names."""
+    normalized = dict(values)
+    for legacy_key, canonical_key in AVT_LEGACY_PARAMETER_ALIASES.items():
+        if legacy_key not in normalized:
+            continue
+        legacy_value = normalized.pop(legacy_key)
+        if canonical_key not in normalized or normalized[canonical_key] is None:
+            normalized[canonical_key] = legacy_value
+    return normalized
+
+
 def avt_overrides_from_mapping(values: dict[str, object] | None, *, ignore_unknown: bool = True) -> AVTConfigOverrides:
     if not values:
         return AVTConfigOverrides()
-    coerced = coerce_strategy_parameters("adaptive_volatility_trend", values, ignore_unknown=ignore_unknown)
+    normalized = _normalize_legacy_parameter_keys(values)
+    coerced = coerce_strategy_parameters("adaptive_volatility_trend", normalized, ignore_unknown=ignore_unknown)
     allowed = set(AVTConfigOverrides.__dataclass_fields__.keys())
     return AVTConfigOverrides(**{key: value for key, value in coerced.items() if key in allowed})
 
@@ -193,6 +221,17 @@ def run_adaptive_volatility_trend(
         config,
         early_stop_drawdown_pct=overrides.early_stop_drawdown_pct if overrides else None,
         compute_full_metrics=compute_full_metrics,
+    )
+
+    # R-7: publish the canonical contract. `avt_long_signal` / `avt_short_signal`
+    # exist in both metrics modes; `attach_canonical_signals` pads truncated
+    # states (early-stop drawdown) with False instead of losing alignment.
+    attach_canonical_signals(
+        bars,
+        long_entry=state["avt_long_signal"],
+        long_exit=state["avt_short_signal"],
+        short_entry=state["avt_short_signal"],
+        short_exit=state["avt_long_signal"],
     )
 
 

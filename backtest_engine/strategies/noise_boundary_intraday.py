@@ -11,6 +11,7 @@ from ..metrics import MetricsInput, compute_metrics
 from ..reports import BacktestRunResult
 from ..configuration import coerce_strategy_parameters, load_strategy_config
 from ..broker import BrokerSimulator, BrokerConfig
+from ._signal_contract import attach_canonical_signals
 
 
 @dataclass
@@ -511,11 +512,23 @@ def run_noise_boundary_intraday(
                 metrics[fast_score_metric] = score
         equity_curve = pd.DataFrame()
 
+    # R-7: publish the canonical contract on a copy so the caller's input frame
+    # is never mutated (the strategy historically returned `data` directly).
+    bars = data.copy()
+    close = bars["close"]
+    attach_canonical_signals(
+        bars,
+        long_entry=close > bands["upper_enter"],
+        long_exit=close < bands["lower_exit"],
+        short_entry=close < bands["lower_enter"],
+        short_exit=close > bands["upper_exit"],
+    )
+
     return BacktestRunResult(
         strategy="noise_boundary_intraday",
         symbol=symbol,
         config=asdict(overrides),
-        bars=data,
+        bars=bars,
         state=state_df,
         trades=trades_df,
         equity_curve=equity_curve,

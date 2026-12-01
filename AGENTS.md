@@ -282,3 +282,11 @@ Summary of what was implemented/fixed in this PR
 - Results of main behavior verification
 ```
 - PR titles and bodies must always be generated based on **actual diffs and commit history** (`git diff`, `git log`).
+
+## MCP fast-filesystem — chemins absolus obligatoires
+
+- **Tous les outils `fast_*`** (`fast_read_file`, `fast_search_files`, `fast_get_directory_tree`, `fast_list_directory`, `fast_read_multiple_files`, `fast_write_file`) exigent un **chemin absolu** commençant par `/home/kidpixel/`.
+- **Interdit** : `"."`, `"./..."`, `"../..."` ou tout chemin relatif. Le daemon `fast-filesystem` est partagé entre projets ; un relatif serait résolu contre son propre `cwd`, pas contre ce dépôt, et peut lire silencieusement un autre projet.
+- **Édition ciblée** : utiliser `filesystem-agent.edit_file` (serveur distinct), pas `fast-filesystem`, avec un chemin absolu.
+- **Vérification** : si un résultat `fast_*` semble provenir d'un autre dépôt, s'arrêter, vérifier le champ `path` et réessayer avec un chemin absolu.
+- **Erreurs attendues** : `-32602 RELATIVE_PATH_UNSUPPORTED`, `-32602 RELATIVE_PATH_ESCAPES_WORKSPACE`, `-32000 PATH_OUTSIDE_ALLOWED_ROOT`.

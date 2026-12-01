@@ -977,9 +977,25 @@ def run_3commas_bot_strategy(
     session = _CommasBotBacktestSession(config, compute_full_metrics, broker, out)
     state_df, trades_df = session.run()
 
+    # R-7: canonical signal contract for live paper trading. The entry signals
+    # are the raw indicator crosses gated by the time filter. The internal
+    # CommasBotConfig.max_entry_price cap is a simulation artefact and must NOT
+    # be applied here: SignalExecutor owns the live max-entry-price guard.
+    long_entry = (out["valid_long_entry"] & out["within_time"]).fillna(False).astype(bool)
+    short_entry = (out["valid_short_entry"] & out["within_time"]).fillna(False).astype(bool)
+    signal_df = pd.DataFrame(
+        {
+            "long_entry": long_entry,
+            "long_exit": short_entry,
+            "short_entry": short_entry,
+            "short_exit": long_entry,
+        },
+        index=out.index,
+    )
+
     if compute_full_metrics:
-        result_df = pd.concat([out, state_df], axis=1)
+        result_df = pd.concat([out, state_df, signal_df], axis=1)
     else:
-        result_df = state_df
+        result_df = pd.concat([state_df, signal_df], axis=1)
 
     return result_df, trades_df

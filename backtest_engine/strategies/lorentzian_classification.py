@@ -22,6 +22,7 @@ from ..metrics import MetricsInput, compute_metrics
 from ..reports import BacktestRunResult
 from ..configuration import coerce_strategy_parameters, load_strategy_config
 from ..broker import BrokerSimulator, BrokerConfig, Order
+from ._signal_contract import attach_canonical_signals
 
 STRATEGY_FILE = (
     Path(__file__).resolve().parents[2]
@@ -328,6 +329,15 @@ def run_lorentzian_classification(
     # Execution
     long_entry, short_entry, long_exit, short_exit, _ = (
         module.run_lorentzian_classification_strategy(bars, config)
+    )
+
+    # R-7: canonical contract, available in both metrics modes.
+    attach_canonical_signals(
+        bars,
+        long_entry=long_entry,
+        long_exit=long_exit,
+        short_entry=short_entry,
+        short_exit=short_exit,
     )
 
     entries_long = long_entry.fillna(False).to_numpy()

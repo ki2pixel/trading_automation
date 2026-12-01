@@ -4,7 +4,7 @@ import time
 from typing import Dict, Optional
 from backtest_engine.live.trading212.client import Trading212Client
 from backtest_engine.live.connection import get_db_connection, get_redis_client
-from backtest_engine.live.ingestion.base import BasePriceIngestor
+from backtest_engine.live.ingestion.base import BasePriceIngestor, resolve_candles_retention_days
 from backtest_engine.live.utils import T212_STATIC_MAPPING
 
 
@@ -96,6 +96,7 @@ class Trading212PriceIngestor(BasePriceIngestor):
         """Writes price dictionary to DB, Redis, and local JSON (in consistency order)."""
         # ── N1-FIX Phase 1: PostgreSQL (must succeed first, single transaction) ──
         pg_succeeded = False
+        retention_days = resolve_candles_retention_days()
         try:
             try:
                 with get_db_connection() as conn:
@@ -119,7 +120,10 @@ class Trading212PriceIngestor(BasePriceIngestor):
                                     close = EXCLUDED.close;
                             """, (normalized_ticker, price, price, price, price))
 
-                        cur.execute("DELETE FROM live_candles_1m WHERE timestamp_minute < NOW() - INTERVAL '7 days'")
+                        cur.execute(
+                            "DELETE FROM live_candles_1m WHERE timestamp_minute < NOW() - make_interval(days => %s)",
+                            (retention_days,),
+                        )
                         conn.commit()
                     pg_succeeded = True
                     print(f"[PriceIngestor] Successfully updated {len(prices)} prices and 1m candles in PostgreSQL.")

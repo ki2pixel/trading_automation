@@ -6,6 +6,7 @@ import logging
 import secrets
 import uuid
 import traceback
+from typing import Any
 from fastapi import FastAPI, HTTPException as FastAPIHTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -293,6 +294,16 @@ def _get_real_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+_RATE_LIMIT_LUA_SCRIPT = """
+local current = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+if current == 1 or ttl == -1 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return current
+"""
+
+
 class RedisRateLimiterMiddleware(BaseHTTPMiddleware):
     """
     Token Bucket / Counter rate limiter middleware using Redis.
@@ -309,6 +320,32 @@ class RedisRateLimiterMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self.rate_limit = rate_limit
         self.window_seconds = window_seconds
+
+    @staticmethod
+    async def _increment_with_window(
+        redis_client: Any,
+        key: str,
+        window: int,
+    ) -> int:
+        """Increment rate-limit key atomically and ensure a positive TTL is attached."""
+        eval_fn = getattr(redis_client, "eval", None)
+        if callable(eval_fn):
+            current = await asyncio.wait_for(
+                eval_fn(_RATE_LIMIT_LUA_SCRIPT, 1, key, window),
+                timeout=2.0,
+            )
+            return int(current)
+
+        # Fallback for minimal test doubles implementing only incr/expire
+        current_requests = await asyncio.wait_for(redis_client.incr(key), timeout=2.0)
+        needs_ttl = current_requests == 1
+        ttl_fn = getattr(redis_client, "ttl", None)
+        if not needs_ttl and callable(ttl_fn):
+            current_ttl = await asyncio.wait_for(ttl_fn(key), timeout=2.0)
+            needs_ttl = int(current_ttl) == -1
+        if needs_ttl:
+            await asyncio.wait_for(redis_client.expire(key, window), timeout=2.0)
+        return int(current_requests)
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
@@ -344,10 +381,12 @@ class RedisRateLimiterMiddleware(BaseHTTPMiddleware):
 
         if redis_client:
             try:
-                # Execution with 2.0s timeout to prevent blocking the event loop
-                current_requests = await asyncio.wait_for(redis_client.incr(key), timeout=2.0)
-                if current_requests == 1:
-                    await asyncio.wait_for(redis_client.expire(key, window), timeout=2.0)
+                # Single atomic round-trip (2.0s timeout) preventing ttl=-1 orphan counters
+                current_requests = await self._increment_with_window(
+                    redis_client,
+                    key,
+                    window,
+                )
 
                 if current_requests > limit:
                     logging.getLogger("trading_audit").warning(

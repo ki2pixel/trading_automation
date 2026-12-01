@@ -969,7 +969,8 @@ def run_hma_crossover_strategy(
     if compute_full_metrics:
         result_df = pd.concat([out, state_df], axis=1)
     else:
-        result_df = state_df
+        # R-7: live paper trading consumes the raw signals even in lean mode.
+        result_df = pd.concat([state_df, out[["long_signal", "short_signal"]]], axis=1)
     trades_df = pd.DataFrame(trades)
 
     return result_df, trades_df

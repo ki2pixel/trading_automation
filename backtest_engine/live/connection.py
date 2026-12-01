@@ -579,6 +579,12 @@ def get_async_redis_client():
             if _async_redis_client is None:
                 import os
                 import redis.asyncio as aioredis
+                from redis.asyncio.retry import Retry
+                from redis.backoff import ExponentialBackoff
+                from redis.exceptions import (
+                    ConnectionError as RedisConnectionError,
+                    TimeoutError as RedisTimeoutError,
+                )
                 redis_url = os.getenv("REDIS_URL")
                 if redis_url:
                     redis_user = os.getenv("REDIS_USER")
@@ -589,6 +595,9 @@ def get_async_redis_client():
                         "socket_connect_timeout": NETWORK_TIMEOUT_DEFAULT,
                         "socket_keepalive": True,
                         "health_check_interval": 30,
+                        "retry_on_timeout": True,
+                        "retry_on_error": [RedisConnectionError, RedisTimeoutError],
+                        "retry": Retry(ExponentialBackoff(cap=0.5, base=0.05), 1),
                     }
                     if redis_user:
                         kwargs["username"] = redis_user

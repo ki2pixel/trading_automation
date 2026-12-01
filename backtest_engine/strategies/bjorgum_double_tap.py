@@ -14,6 +14,7 @@ import pandas as pd
 from ..metrics import MetricsInput, compute_metrics
 from ..reports import BacktestRunResult
 from ..configuration import coerce_strategy_parameters, load_strategy_config
+from ._signal_contract import attach_canonical_signals
 
 
 def clear_bjorgum_double_tap_feature_cache() -> None:
@@ -165,6 +166,16 @@ def run_bjorgum_double_tap(
         config,
         early_stop_drawdown_pct=overrides.early_stop_drawdown_pct if overrides else None,
         compute_full_metrics=compute_full_metrics,
+    )
+
+    # R-7: canonical contract. The strategy has no dedicated exit signals:
+    # the opposite entry closes the current position (single-position flip).
+    attach_canonical_signals(
+        bars,
+        long_entry=state["long_signal"],
+        long_exit=state["short_signal"],
+        short_entry=state["short_signal"],
+        short_exit=state["long_signal"],
     )
 
     if compute_full_metrics:

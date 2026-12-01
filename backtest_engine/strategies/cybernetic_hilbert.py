@@ -26,6 +26,7 @@ from ..metrics import MetricsInput, compute_metrics
 from ..reports import BacktestRunResult
 from ..configuration import coerce_strategy_parameters, load_strategy_config
 from ..broker import BrokerSimulator, BrokerConfig, Order
+from ._signal_contract import attach_canonical_signals
 
 # ---------------------------------------------------------------------------
 # Shared-memory globals (mounted by shm_allocators / worker init)
@@ -389,6 +390,17 @@ def run_cybernetic_hilbert(
         hilbert_smooth_period=hilbert_smooth_period,
         phase_mode_enabled=phase_mode_enabled,
         require_cycling_bars=require_cycling_bars,
+    )
+
+    # R-7: publish the canonical contract before the direction mask below.
+    # The raw signal is what live paper trading consumes; trade-direction
+    # filtering is a simulation concern and must not erase the columns.
+    attach_canonical_signals(
+        bars,
+        long_entry=entries_long,
+        long_exit=exits_long,
+        short_entry=entries_short,
+        short_exit=exits_short,
     )
 
     # Determine trade direction filter

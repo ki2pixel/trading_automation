@@ -18,6 +18,7 @@ from ..metrics import MetricsInput, compute_metrics
 from ..reports import BacktestRunResult
 from ..configuration import coerce_strategy_parameters, load_strategy_config
 from ..broker import BrokerSimulator, BrokerConfig, Order
+from ._signal_contract import attach_canonical_signals
 
 import sys
 import os
@@ -296,6 +297,16 @@ def run_smart_trader_geometric(
     df = data.copy()
     df = add_smart_trader_geometric_features(df, config)
     raw_state, _ = run_smart_trader_geometric_strategy(df, config)
+
+    # R-7: canonical contract. `df` is the enriched copy that already carries
+    # the four signal columns; `bars` is the OHLCV-only frame used downstream.
+    attach_canonical_signals(
+        bars,
+        long_entry=df["long_entry"],
+        long_exit=df["long_exit"],
+        short_entry=df["short_entry"],
+        short_exit=df["short_exit"],
+    )
 
     entries_long = df['long_entry'].fillna(False).to_numpy()
     entries_short = df['short_entry'].fillna(False).to_numpy()

@@ -173,6 +173,43 @@ class TestBybitIngestor(unittest.TestCase):
             ("ltcusdt", datetime.fromtimestamp(1672531260.0, tz=timezone.utc), Decimal("102.0"), Decimal("103.0"), Decimal("102.0"), Decimal("102.5"))
         )
 
+    @patch("backtest_engine.live.bybit.ingestor.get_redis_client")
+    @patch("backtest_engine.live.bybit.ingestor.get_db_connection")
+    def test_delete_uses_configured_retention(self, mock_get_db, mock_get_redis):
+        # Given: a 45-day retention override and mocked IO
+        mock_get_redis.return_value = MagicMock()
+        self.client.get_ticker_price = MagicMock(return_value={
+            "result": {"list": [{"symbol": "LTCUSDT", "lastPrice": "102.5"}]}
+        })
+        self.client.get_klines = MagicMock(return_value={
+            "result": {"list": [["1672531260000", "102.0", "103.0", "102.0", "102.5", "500"]]}
+        })
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_get_db.return_value.__enter__.return_value = mock_conn
+
+        ingestor = BybitPriceIngestor(
+            self.client,
+            symbols=["LTCUSDT"],
+            cache_path="/tmp/test_bybit_prices_retention.json",
+        )
+        mock_cur.execute.reset_mock()
+
+        # When: polling inside the retention override
+        with patch.dict("os.environ", {"LIVE_CANDLES_RETENTION_DAYS": "45"}):
+            prices = ingestor.poll_and_cache()
+
+        # Then: exactly one parameterised DELETE carries the configured window
+        self.assertEqual(prices, {"ltcusdt": 102.5})
+        delete_calls = [
+            call for call in mock_cur.execute.call_args_list
+            if "DELETE FROM live_candles_1m" in call[0][0]
+        ]
+        self.assertEqual(len(delete_calls), 1)
+        self.assertIn("make_interval(days => %s)", delete_calls[0][0][0])
+        self.assertEqual(delete_calls[0][0][1], ("ltcusdt", 45))
+
     def test_public_only_mode(self):
         # Setup config and client without credentials
         with patch.dict("os.environ", {"BYBIT_API_KEY": "", "BYBIT_API_SECRET": "", "BYBIT_DEMO_API_KEY": "", "BYBIT_DEMO_API_SECRET": ""}):

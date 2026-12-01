@@ -15,6 +15,7 @@ import pandas as pd
 from ..metrics import MetricsInput, compute_metrics
 from ..reports import BacktestRunResult
 from ..configuration import coerce_strategy_parameters, load_strategy_config
+from ._signal_contract import attach_canonical_signals
 
 
 def clear_pmax_explorer_feature_cache() -> None:
@@ -163,6 +164,16 @@ def run_pmax_explorer(
         config,
         early_stop_drawdown_pct=overrides.early_stop_drawdown_pct if overrides else None,
         compute_full_metrics=compute_full_metrics,
+    )
+
+    # R-7: canonical contract. PMax has no dedicated exit signal; the opposite
+    # flip closes the current position.
+    attach_canonical_signals(
+        bars,
+        long_entry=state["long_signal"],
+        long_exit=state["short_signal"],
+        short_entry=state["short_signal"],
+        short_exit=state["long_signal"],
     )
 
     if compute_full_metrics:

@@ -844,6 +844,9 @@ def run_range_filter_strategy(
             "realized_net_pnl_on_fill": records_df["realized_net_pnl_on_fill"],
             "estimated_net_if_closed_now": records_df["estimated_net_if_closed_now"],
         }, index=result.index)
+        # R-7: live paper trading consumes the raw signals even in lean mode.
+        out_df["long_signal"] = result["long_signal"].reindex(out_df.index, fill_value=False)
+        out_df["short_signal"] = result["short_signal"].reindex(out_df.index, fill_value=False)
         return out_df, trades_df
 
 # Example usage:

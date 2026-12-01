@@ -5,7 +5,7 @@ import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Dict, List, Optional
-from backtest_engine.live.ingestion.base import BasePriceIngestor
+from backtest_engine.live.ingestion.base import BasePriceIngestor, resolve_candles_retention_days
 from backtest_engine.live.bybit.client import BybitClient
 from backtest_engine.live.connection import get_db_connection, get_redis_client
 
@@ -106,6 +106,7 @@ class BybitPriceIngestor(BasePriceIngestor):
         prices: Dict[str, float] = {}
         staged_redis: list[tuple[str, str]] = []
         redis_client = get_redis_client()
+        retention_days = resolve_candles_retention_days()
 
         for symbol in self.symbols:
             try:
@@ -159,8 +160,8 @@ class BybitPriceIngestor(BasePriceIngestor):
                                 """, (symbol_lower, dt, o, h, l, c))
 
                             cur.execute(
-                                "DELETE FROM live_candles_1m WHERE ticker = %s AND timestamp_minute < NOW() - INTERVAL '7 days'",
-                                (symbol_lower,),
+                                "DELETE FROM live_candles_1m WHERE ticker = %s AND timestamp_minute < NOW() - make_interval(days => %s)",
+                                (symbol_lower, retention_days),
                             )
                         conn.commit()
                         # PT-04: Stage Redis write ONLY after successful PG commit

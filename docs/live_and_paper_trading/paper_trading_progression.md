@@ -10,6 +10,7 @@ Ce document consigne l'historique des phases d'évaluation du moteur de Paper Tr
 - **Phase 2 (À partir du 25/07/2026)** : Réajustement et basculement sur le portefeuille certifié des **53 setups d'Optuna** (8 actifs/stratégies champions, fermeture des positions Phase 1 pour remise à zéro du benchmark).
 - **Phase 2, point d'étape (26/07/2026 au 19/09/2026)** : 45 trades clôturés, PnL brut **+3.28 €**, PnL net simulé Bybit **-23.72 €** ; 5 des 8 setups champions n'ont généré aucun trade et les positions se referment à la première bougie suivant l'entrée. Diagnostic complet en section 3.
 - **Phase 3-A - Remédiation (20/09/2026)** : sorties à une bougie corrigées à la racine et traçabilité des sorties rétablie. **Point de bascule comportemental** : les configurations ont été alignées en cours de session, sans aucune position ouverte au moment du changement ; les correctifs de code (R-1, R-4, R-5) prennent effet au redéploiement du moteur. Toute statistique postérieure au 20/09/2026 relève d'un régime différent de celui analysé en section 3.
+- **Phase 3-B, bilan post-remédiation (21/09/2026 au 01/12/2026)** : 37 trades clôturés (+ 1 position ouverte sur `NVO`), PnL brut **+22.61 €**, PnL net simulé Bybit **+0.39 €**. Les sorties à une bougie sont totalement éradiquées (`0` trade ≤ 15 min), le payoff ratio remonte de **0.84** à **2.60**, et 100 % des sorties portent un motif tracé ; en revanche, les 5 setups non-`momentum_based_zigzag` restent à **0 trade** depuis 129 jours en raison d'un défaut de contrat `result.bars['long_entry']` dans le code des stratégies. Bilan complet en section 4.
 
 ---
 
@@ -191,7 +192,7 @@ Toutes les remédiations ci-dessous ont été exécutées le 20/09/2026, hors R-
 | :--- | :--- | :--- | :--- | :--- |
 | **R-1** | Réinitialiser l'état des règles de sortie à chaque nouvelle position (contrat `reset()` porté par `ExitRule` et `ExitOrchestrator`, détection du changement de position par `paper_positions.id`) | `backtest_engine/broker.py`, `signal_executor.py:_maybe_reset_exit_rules` | Supprime la sortie systématique à une bougie, cause n°1 de l'effondrement du payoff | **✅ Appliqué** |
 | **R-2** | Désactiver les trailing stops non certifiés (`NVO`, `randnleur`, `SAP`) et porter le plafond statique de `GMAB` de 300.00 € à 400.00 € | `backtest_engine/live/paper_trading/config_alignment.py`, `scripts/align_paper_configs.py` | Élimine la dérive entre le portefeuille documenté et le portefeuille exécuté | **✅ Appliqué** |
-| **R-3** | Étendre le Minimum Holding Period aux règles de sortie broker | `signal_executor.py:1216-1300` | Reformulé puis abandonné : bloquer un trailing stop ou un stop de sécurité par un MHP reviendrait à retarder une sortie de protection. Le MHP reste limité aux signaux de stratégie, son périmètre réel est désormais documenté au §4.B | 📋 **Abandonné** |
+| **R-3** | Étendre le Minimum Holding Period aux règles de sortie broker | `signal_executor.py:1216-1300` | Reformulé puis abandonné : bloquer un trailing stop ou un stop de sécurité par un MHP reviendrait à retarder une sortie de protection. Le MHP reste limité aux signaux de stratégie, son périmètre réel est désormais documenté au §5.B | 📋 **Abandonné** |
 | **R-4** | Persister `exit_reason` sur les transactions, porter la rétention des évaluations à 7 jours (variable `PAPER_EVAL_RETENTION_HOURS`) et exposer le motif dans l'API et le dashboard | Migration V4 (`db_setup.py`), `signal_executor.py`, `api.py`, `engine.py`, `static/index.html`, `static/js/modules/logs.js` | Sans traçabilité, aucun post-mortem n'était possible au-delà de 48 h | **✅ Appliqué** (historique antérieur non rétroactif) |
 | **R-5** | Ne plus mémoriser la valeur `None` dans le cache du close de veille | `execution_guards.py:44-74` | Empêche le repli statique de figer le plafond d'entrée pour 24 h (exposition `GMAB`) | **✅ Appliqué** |
 | **R-6** | Introduire un plancher d'espérance : ne router un signal que si l'amplitude attendue excède les frais aller-retour | Pre-trade checks `signal_executor.py` | Contredit la règle d'ingénierie quantique du §2.A : à traiter comme un chantier de re-validation, avec WFA sur les actifs de référence | 📋 **Proposé** |
@@ -200,7 +201,108 @@ Effets attendus, à contrôler lors du prochain point d'étape : effondrement de
 
 ---
 
-## 4. Pistes d'Amélioration & Automatisation Future (Feuille de Route)
+## 4. Phase 3 : Bilan Post-Remédiation & Audit Structurel (21/09/2026 au 01/12/2026)
+
+Le présent bilan couvre les transactions postérieures aux remédiations du 20/09/2026 (§3.F), depuis la première entrée du `21/09/2026 10:21:13` (`randnleur`) jusqu'au `01/12/2026 15:16:38` (fuseau `Europe/Paris` issu de l'export dashboard `static/js/modules/logs.js`). La présence systématique de `exit_reason` dès la première clôture (`23/09/2026`) et la disparition immédiate des sorties à une bougie confirment le déploiement effectif de R-1, R-2 et R-4 en production dès l'ouverture de cette fenêtre.
+
+**Note méthodologique sur la reconstitution depuis l'export UI** : l'appariement suit le protocole FIFO par couple `(asset, strategy_name)` de `backtest_engine/live/paper_trading/reporting.py`. L'interface (`logs.js:94-98`) arrondissant l'affichage des prix unitaires et des totaux à 2 décimales alors que `SignalExecutor` (`signal_executor.py:1037-1058, 1170`) alloue exactement **300.00 €** par `BUY` (avec des prix bruts à 3 décimales sur `NVO`, par ex. `34.571 €`), les calculs ci-dessous utilisent la base nominale `300.00 €` (`total_value` de l'achat) comme `cost_basis` et le `total_value` affiché à la vente comme `proceeds`. *(À titre de contrôle, un recalcul strict sur les prix unitaires arrondis à 2 décimales donne `+22.48 €` brut et `+0.25 €` net simulé Bybit, soit un écart résiduel de `0.13 €` concentré sur `NVO`.)*
+
+### A. Synthèse des Performances Globale (37 Trades Appariés FIFO)
+
+| Métrique Financière / Quantitative | Valeur Constatée (Phase 3-B) | Rappel Phase 2 (26/07 - 19/09) | Rappel Phase 1 (30/06 - 24/07) |
+| :--- | :--- | :--- | :--- |
+| **Période d'Évaluation** | **21 Septembre 2026 au 01 Décembre 2026** (72 jours) | 26/07 au 19/09 (56 jours) | 30/06 au 24/07 (25 jours) |
+| **Total Transactions** | **75 transactions** (38 BUY / 37 SELL) | 90 transactions (45 / 45) | 178 transactions |
+| **Paires Achat/Vente Clôturées** | **37 trades complets** (0 vente orpheline, **1 lot ouvert** `NVO` au 01/12 15:16 : `7.942391` u. à `37.77 €` / `300.00 €`) | 45 trades complets (0 ouvert) | 87 trades complets (4 ouverts) |
+| **Win Rate (Taux de Réussite)** | **32.43 %** (12 Gagnants / 25 Perdants) | 57.78 % (26 / 19) | 36.78 % (32 / 55) |
+| **PnL Brut / Net Trading 212 (€)** | **+22.61 €** sur **22 222.61 €** de turnover (+0.94 % sur 2 400 € ; +2.51 % sur 900 € actifs) | +3.28 € sur 27 003.28 € | +71.52 € |
+| **PnL Net Simulé (Bybit 0.10 %)** | **+0.39 €** (Coût total des commissions : **22.22 €**) | -23.72 € (frais : 27.00 €) | +21.91 € (frais : 49.61 €) |
+| **Gain Moyen (Average Win)** | **+9.49 €** (+3.16 %) | +0.96 € (+0.32 %) | +6.06 € (+2.25 %) |
+| **Perte Moyenne (Average Loss)** | **-3.65 €** (-1.22 %) | -1.14 € (-0.38 %) | -2.22 € (-0.75 %) |
+| **Payoff Ratio (Gain/Perte)** | **2.60** (asymétrie positive restaurée, > 2.0) | 0.84 (< 1.0) | 2.72 |
+| **Profit Factor** | **1.25** (Gross Wins 113.87 € / Gross Losses 91.26 €) | 1.15 (24.96 € / 21.68 €) | 1.58 (194.02 € / 122.50 €) |
+| **Espérance par Trade** | **+0.61 € / trade** (+0.204 %) | +0.07 € / trade (+0.024 %) | +0.82 € / trade (+0.35 %) |
+| **Durée Moyenne de Rétention** | **67.51 heures** (2.81 jours ; min 44.0 min, max 12.99 j) | 3.12 heures (9.0 min - 23.98 h) | 21.07 heures |
+| **Trades clôturés ≤ 15 min (1 bougie)** | **0 / 37 (0.0 %)** | 18 / 45 (40.0 %) | non isolé |
+| **Trades clôturés en moins de 2 h** | **3 / 37 (8.1 %)** (tous sur SL dur 0.5 % `NVO`) | 34 / 45 (75.6 %) | 32 / 87 (36.8 %) |
+| **Trades clôturés en moins de 1 jour** | **16 / 37 (43.2 %)** | 45 / 45 (100 %) | non mesuré |
+| **Trades clôturés au-delà d'un jour** | **21 / 37 (56.8 %)** | 0 / 45 (0.0 %) | non mesuré |
+| **Max Drawdown (courbe réalisée)** | **-38.57 €** sur base 2 400 € (-1.59 %, pic 21/10 → creux 03/11) ; pire bucket en € : **-28.60 € (-8.50 %)** sur `randnleur` (`SAP` : -27.34 € / -9.11 %) | -27.87 € (-1.16 %) | -38.76 € |
+
+**Validation des trois effets attendus (§3.F)** :
+
+1. **Éradication des sorties à une bougie** : la tranche `≤ 15 min` passe de **18/45 (40.0 %)** à **0/37 (0.0 %)** ; les durées `> 1 j` passent de **0 %** à **56.8 %**, portant la rétention moyenne à **67.51 h** (`× 21.6`).
+2. **Respect du MHP (≥ 3 bougies)** : hors déclenchements de `NetBracketExitRule`, le trade le plus court clôturé sur `Strategy Exit Signal` dure **260 min** (`4.33 h` sur `randnleur` 10m), et les sorties nocturnes sur `NVO` 45m (`22/09 16:16 → 23/09 09:31`) et `SAP` 30m (`30/11 16:30 → 01/12 09:30`) comptent exactement **3 bougies clôturées** en séance.
+3. **Traçabilité rétablie à 100 %** : les **37 transactions `SELL`** comportent toutes un `exit_reason` explicite.
+
+Répartition des durées de rétention : **0 trade ≤ 15 min**, 3 de 15 min à 2 h, 13 de 2 h à 1 j, **21 au-delà d'un jour**.
+
+**Bilan mensuel et cumulé Phase 2 + Phase 3 (26/07 au 01/12/2026)** :
+
+- **Par mois de clôture (Phase 3-B)** : Septembre (21–30/09) : 7 trades (2G/5P), **-16.57 €** brut / **-20.75 €** net ; Octobre : 15 trades (5G/10P), **+28.69 €** brut / **+19.66 €** net ; Novembre : 14 trades (5G/9P), **+12.64 €** brut / **+4.23 €** net ; Décembre (01/12) : 1 trade (0G/1P), **-2.15 €** brut / **-2.75 €** net.
+- **Cumul depuis la remise à zéro du 25/07 (129 jours)** : **82 trades clôturés** (38G / 44P, Win Rate **46.34 %**), **49 225.89 €** de turnover, **+25.89 €** de PnL brut Trading 212 et **-23.33 €** de PnL net simulé Bybit (`49.22 €` de frais simulés). Les `+0.39 €` nets de la Phase 3 compensent tout juste les frais courants sans absorber la perte nette de `-23.72 €` héritée de la Phase 2.
+
+---
+
+### B. Décomposition par Setup Champion & Motifs de Sortie
+
+| Setup | Tf | Trades | Win Rate | PnL Brut | PnL Net Simulé | Profit Factor | Payoff | Rétention Moy. | Max DD Bucket | Théorique / mois |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`NVO`** / `momentum_based_zigzag` | 45m | 18 | 33.33 % | +30.82 € | **+19.99 €** | 2.40 | 4.81 | 53.72 h | -17.51 € (-5.84 %) | 18.18 € |
+| **`randnleur`** / `momentum_based_zigzag` | 10m | 11 | 27.27 % | +14.25 € | **+7.64 €** | 1.47 | 3.92 | 67.48 h | -28.60 € (-8.50 %) | 0.84 € |
+| **`SAP`** / `momentum_based_zigzag` | 30m | 8 | 37.50 % | -22.46 € | **-27.24 €** | 0.42 | 0.70 | 98.57 h | -27.34 € (-9.11 %) | 2.29 € |
+| **`ZEAL.CO`** / `cybernetic_hilbert` | 45m | **0** | n/a | 0.00 € | 0.00 € | n/a | n/a | n/a | 0.00 € | 56.73 € |
+| **`GMAB`** / `3commas_bot` | 60m | **0** | n/a | 0.00 € | 0.00 € | n/a | n/a | n/a | 0.00 € | 8.78 € |
+| **`dpwdeeur`** / `adaptive_volatility_trend` | 45m | **0** | n/a | 0.00 € | 0.00 € | n/a | n/a | n/a | 0.00 € | 6.88 € |
+| **`teniteur`** / `3commas_bot` | 30m | **0** | n/a | 0.00 € | 0.00 € | n/a | n/a | n/a | 0.00 € | 6.83 € |
+| **`akzanleur`** / `adaptive_volatility_trend` | 30m | **0** | n/a | 0.00 € | 0.00 € | n/a | n/a | n/a | 0.00 € | 5.65 € |
+
+**Ventilation par `exit_reason` (37 clôtures)** :
+
+| Motif de Sortie (`exit_reason`) | Trades | Actifs | Win / Loss (WR) | PnL Brut | PnL Net Simulé | Rétention Moy. | Plage PnL (%) |
+| :--- | ---: | :--- | :--- | ---: | ---: | ---: | :--- |
+| **`Strategy Exit Signal`** | 25 | `NVO` (8), `randnleur` (10), `SAP` (7) | 11 / 14 (44.00 %) | +14.88 € | -0.13 € | 75.36 h (3.14 j) | -4.56 % à +9.72 % |
+| **`NetBracketExitRule: Net SL reached (0.5%)`** | 10 | `NVO` (10) | 0 / 10 (0.00 %) | -21.14 € | -27.12 € | 28.14 h (1.17 j) | -0.97 % à -0.53 % |
+| **`NetBracketExitRule: Net TP reached (13.4%)`** | 1 | `randnleur` (1) | 1 / 0 (100.0 %) | +43.55 € | +42.91 € | 311.82 h (12.99 j) | +14.52 % |
+| **`NetBracketExitRule: Net SL reached (4.8%)`** | 1 | `SAP` (1) | 0 / 1 (0.00 %) | -14.68 € | -15.27 € | 20.52 h (0.85 j) | -4.89 % |
+
+Trois enseignements ressortent de ces ventilations :
+
+1. **Asymétrie restaurée, mais portée par deux captures de tendance** : l'espérance brute progresse d'un facteur **8.4** (+0.204 % par trade contre +0.024 % en Phase 2), franchissant tout juste le seuil des frais aller-retour Bybit (0.20 %). Toutefois, un seul trade (`randnleur` le 21/10 sur `Net TP reached (13.4%)` à **+43.55 € / +14.52 %**) explique l'intégralité du résultat positif : hors ce TP, les 36 autres trades cumulent **-20.94 €** brut (**-42.52 €** net simulé).
+2. **Bifurcation comportementale sur `NVO`** : les 8 sorties sur `Strategy Exit Signal` affichent **6G / 2P (75.0 % WR)** pour **+51.96 €** brut (**+47.11 €** net, dont +29.15 € le 04/11 et +12.09 € le 30/11). À l'opposé, **10 trades sur 18 (55.6 %)** ont été stoppés par `Net SL reached (0.5%)` pour **-21.14 €** brut (**-27.12 €** net), avec un dépassement systématique du seuil nominal (`-0.53 %` à `-0.97 %`, moyenne `-0.70 %`) dû aux gaps d'ouverture et à l'intervalle d'évaluation (`signal_executor.py:1309-1320`).
+3. **Sous-performance persistante de `SAP` et fragilité de `randnleur` hors TP** : `SAP` enchaîne **-22.46 €** brut (PF 0.42), plombé par trois pertes de -2.98 % à -4.89 % (-8.93 €, -9.73 € et -14.68 € sur SL 4.8 %) ; sur `randnleur`, hors le TP du 21/10, les 10 autres trades perdent **-29.30 €** brut (2G / 8P).
+
+---
+
+### C. Cause Racine Vérifiée des Cinq Setups Silencieux (0 Trade en 129 Jours)
+
+Malgré la hausse du plafond statique de `GMAB` à 400.00 € (R-2) et la correction du cache `_prev_close_cache` (R-5), les cinq setups qui totalisent **84.87 €/mois théoriques** (`ZEAL.CO`, `GMAB`, `dpwdeeur`, `teniteur`, `akzanleur`) n'ont exécuté **aucune transaction** sur l'ensemble des Phases 2 et 3 (129 jours).
+
+L'audit du code source met en évidence un **défaut de contrat déterministe** entre `SignalExecutor` et les trois stratégies concernées :
+
+- `SignalExecutor.evaluate_and_execute_strategies` (`signal_executor.py:869-875`) extrait exclusivement les colonnes **`long_entry`** et **`long_exit`** de `run_result.bars` via `last_closed_result.get('long_entry', False)`. Toute colonne absente retombe silencieusement à `False` (`NO_SIGNAL`), sans lever d'exception ni erreur de statut.
+- Seule `momentum_based_zigzag` (`backtest_engine/strategies/momentum_based_zigzag.py:138-143`) écrit `long_entry` et `long_exit` dans `bars` avant de retourner `BacktestRunResult`. Les trois autres stratégies actives omettent toutes ce contrat :
+  1. **`cybernetic_hilbert` (`ZEAL.CO`)** — `backtest_engine/strategies/cybernetic_hilbert.py:378-392, 603-612` : les signaux `entries_long` et `exits_long` restent dans des tableaux NumPy locaux et ne sont jamais recopiés dans `bars` (qui ne contient que `open, high, low, close, volume`). Ce défaut explique directement les évaluations `NO_SIGNAL` observées en marché ouvert dès le §3.D.
+  2. **`3commas_bot` (`GMAB`, `teniteur`)** — `backtest_engine/strategies/commas_bot.py:188-193, 223-232` et `pine_scripts_convert_to_python/strategy/3Commas-Bot.py:377, 421, 943-985` : `run_3commas_bot_strategy` travaille sur une copie `out = df.copy()` (où le signal s'appelle `valid_long_entry`, et non `long_entry`) et retourne `BacktestRunResult(..., bars=bars)` avec le DataFrame OHLCV brut intact.
+  3. **`adaptive_volatility_trend` (`dpwdeeur`, `akzanleur`)** — `backtest_engine/strategies/adaptive_volatility_trend.py:190-196, 229-238` et `pine_scripts_convert_to_python/strategy/Adaptive-Volatility-Trend-Strategy-V3-Capped-Bucket-by-WillyAlgoTrader.py:351, 514-515, 1074-1113` : `backtest_avt_strategy` travaille également sur `out = df.copy()` (sous le nom `avt_long_signal`, même omis lorsque `SignalExecutor` passe `compute_full_metrics=False` à `signal_executor.py:491`) et restitue un `bars` dépourvu de toute colonne de signal.
+
+**Bloqueur secondaire de fenêtre d'historique identifié dans le code** :
+
+- `ingestor.py:122` purge `live_candles_1m` à **7 jours calendaires** (soit 5 jours de bourse, ≈ **45 bougies de 60m** sur Xetra `09:00-17:30` pour `GMAB` et ≈ **60 bougies de 45m** pour `dpwdeeur`), tandis que `_compute_min_bars_needed` (`signal_executor.py:145-156`) impose un plancher de **50 bougies** et que `max_lookback_minutes` (`signal_executor.py:580-603`) est exprimé en minutes calendaires (`min_bars * tf_minutes`, soit `3 000 min = 50 h` pour `60m`) sans compenser les nuits ni les week-ends. De plus, `adaptive_volatility_trend` applique un warmup interne `max(effective_length * 2, 50) = 90` bougies pour `dpwdeeur` (`length=45`). Une fois le contrat `long_entry` réparé, les setups `60m` et `45m` resteraient donc exposés à un blocage `WAITING_DATA` ou à des signaux non amorcés si la rétention 1m et la fenêtre de lookback ne sont pas élargies.
+
+---
+
+### D. Plan d'Ajustement Phase 4 (Statut au 01/12/2026)
+
+| Réf. | Correctif | Localisation | Justification | Statut |
+| :--- | :--- | :--- | :--- | :--- |
+| **R-7** | Exposer les colonnes canoniques `long_entry` / `long_exit` (et `short_entry` / `short_exit`) sur `BacktestRunResult.bars` pour `cybernetic_hilbert`, `3commas_bot` et `adaptive_volatility_trend`, et couvrir tout `StrategyRegistry` par un test de contrat | `cybernetic_hilbert.py`, `commas_bot.py`, `adaptive_volatility_trend.py`, `tests/` | Débloque les **5 setups silencieux** (84.87 €/mois théoriques) bloqués à 0 trade depuis 129 jours sur `NO_SIGNAL` | 📋 **Proposé (Critique)** |
+| **R-8** | Étendre la rétention `live_candles_1m` (ex. 21 à 30 jours) et ajuster `max_lookback_minutes` aux heures d'ouverture / week-ends | `ingestor.py:122`, `signal_executor.py:580-603` | Prévient le blocage `WAITING_DATA` sur `GMAB` (60m, < 50 bougies sur 7 j) et le défaut de warmup sur `dpwdeeur` (90 bougies requises) | 📋 **Proposé (Haute)** |
+| **R-9** | Auditer en re-validation WFA la sensibilité du SL `0.5 %` sur `NVO` (10/18 sorties à perte moyenne `-0.70 %`) et la pertinence du maintien de `SAP` (PF 0.42) | Étude WFA (en coordination avec **R-6**) | Respecte la règle d'ingénierie quantique (§2.A : aucune retouche manuelle) tout en ciblant la principale source d'érosion constatée | 📋 **À arbitrer** |
+
+---
+
+## 5. Pistes d'Amélioration & Automatisation Future (Feuille de Route)
 
 ### A. Garde-Fou Dynamique de Prix (`Max Entry Price` Automatique)
 **✅ Intégré — 2026-07-27**

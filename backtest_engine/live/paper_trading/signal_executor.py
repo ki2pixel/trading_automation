@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal
@@ -141,19 +142,121 @@ class SignalExecutor:
             return int(tf[:-3])
         return int(tf)
 
-    @staticmethod
-    def _compute_min_bars_needed(indicator_params: dict) -> int:
-        """Compute dynamic warmup period based on indicator lookback parameters."""
+    _AVT_STRATEGY_NAME = "adaptive_volatility_trend"
+    _AVT_PRESET_WARMUP_LENGTHS: Dict[str, int] = {
+        "Conservative": 30,
+        "Aggressive": 12,
+        "Scalping": 8,
+    }
+    _DEFAULT_SESSION_MINUTES = 480
+
+    @classmethod
+    def _compute_avt_warmup_bars(cls, indicator_params: dict) -> int:
+        """Mirror `_effective_parameters` + `warmup_bars` from the AVT module."""
+        preset = str(indicator_params.get("preset") or "Default")
+        if preset in cls._AVT_PRESET_WARMUP_LENGTHS:
+            effective_length = cls._AVT_PRESET_WARMUP_LENGTHS[preset]
+        else:
+            try:
+                effective_length = int(indicator_params.get("length", 21))
+            except (TypeError, ValueError):
+                effective_length = 21
+        return max(effective_length * 2, 50)
+
+    @classmethod
+    def _compute_min_bars_needed(
+        cls,
+        indicator_params: dict,
+        strategy_name: Optional[str] = None,
+    ) -> int:
+        """Compute dynamic warmup period based on indicator lookback parameters.
+
+        ``strategy_name`` is optional to stay backward compatible with legacy
+        callers. It only adds the internal warmup floor of strategies that
+        silently discard the first bars (currently A.V.T.).
+        """
         min_bars_needed = 2
         if indicator_params:
             lookbacks = [50]
             for k, v in indicator_params.items():
-                if isinstance(v, (int, float)):
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
                     k_lower = k.lower()
                     if any(term in k_lower for term in ["length", "period", "len", "lookback", "window", "bars"]):
                         lookbacks.append(int(v))
             min_bars_needed = max(lookbacks)
+            if strategy_name == cls._AVT_STRATEGY_NAME:
+                # +1 bar of index margin + 1 still-forming bar dropped by
+                # `df_aggregated.iloc[:-1]` in the evaluation loop.
+                min_bars_needed = max(
+                    min_bars_needed,
+                    cls._compute_avt_warmup_bars(indicator_params) + 2,
+                )
         return min_bars_needed
+
+    @classmethod
+    def _session_minutes_from_config(cls, config: Optional[Dict[str, Any]]) -> int:
+        """Return the trading session length in minutes, or the 480 min fallback."""
+        if not config:
+            return cls._DEFAULT_SESSION_MINUTES
+        try:
+            open_h, open_m = (int(part) for part in str(config.get("open", "")).split(":", 1))
+            close_h, close_m = (int(part) for part in str(config.get("close", "")).split(":", 1))
+        except (TypeError, ValueError):
+            return cls._DEFAULT_SESSION_MINUTES
+        session_minutes = (close_h * 60 + close_m) - (open_h * 60 + open_m)
+        if session_minutes <= 0:
+            return cls._DEFAULT_SESSION_MINUTES
+        return session_minutes
+
+    @staticmethod
+    def _lookup_market_hours_config(
+        hours_config: Optional[Dict[str, Any]],
+        asset: str,
+    ) -> Optional[Dict[str, Any]]:
+        if not hours_config:
+            return None
+        config = hours_config.get(asset)
+        if config is not None:
+            return config
+        asset_lower = asset.lower()
+        for key, value in hours_config.items():
+            if str(key).lower() == asset_lower:
+                return value
+        return None
+
+    def _compute_calendar_lookback_minutes(
+        self,
+        tf_minutes: int,
+        min_bars: int,
+        asset: str,
+        market_hours: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Convert a bar count into a calendar-minute lookback window.
+
+        Crypto trades 24/7. Equities only trade during their session, so the
+        naive ``min_bars * tf_minutes`` under-fetches history by the ratio of
+        calendar time to session time and ignores weekends.
+        """
+        if tf_minutes <= 0 or min_bars <= 0:
+            raise ValueError(
+                f"tf_minutes and min_bars must be positive, got {tf_minutes} and {min_bars}"
+            )
+
+        hours_config = market_hours if market_hours is not None else self.market_hours
+        config = self._lookup_market_hours_config(hours_config, asset)
+
+        if is_crypto_asset(asset) or (
+            config is not None
+            and (config.get("is_crypto") is True or config.get("exchange") == "CRYPTO")
+        ):
+            return (min_bars + 2) * tf_minutes
+
+        session_minutes = self._session_minutes_from_config(config)
+        trading_days_needed = math.ceil((min_bars * tf_minutes) / session_minutes)
+        # 5 trading days per calendar week + 2 days of margin for holidays and
+        # partial sessions at the boundaries of the requested window.
+        calendar_days = trading_days_needed + 2 * math.ceil(trading_days_needed / 5) + 2
+        return calendar_days * 1440
 
     def is_market_open(self, asset: str) -> bool:
         if self._is_market_open_func:
@@ -582,12 +685,23 @@ class SignalExecutor:
             asset = config[2]
             if asset not in market_open_status:
                 market_open_status[asset] = self.is_market_open(asset)
-            if market_open_status[asset]:
-                active_assets.add(asset.lower())
+            if not market_open_status[asset]:
+                continue
+            active_assets.add(asset.lower())
             tf_minutes = self._parse_timeframe_minutes(config[3])
             indicator_params_config = config[9] or {}
-            min_bars = self._compute_min_bars_needed(indicator_params_config)
-            max_lookback_minutes = max(max_lookback_minutes, min_bars * tf_minutes)
+            min_bars = self._compute_min_bars_needed(
+                indicator_params_config,
+                strategy_name=config[1],
+            )
+            max_lookback_minutes = max(
+                max_lookback_minutes,
+                self._compute_calendar_lookback_minutes(
+                    tf_minutes=tf_minutes,
+                    min_bars=min_bars,
+                    asset=asset,
+                ),
+            )
 
         # Batch fetch all 1m candles for active assets (P1: timestamp range scan)
         candles_by_ticker: Dict[str, list] = {}
@@ -682,7 +796,10 @@ class SignalExecutor:
             if len(candle_rows) < 10:
                 # Not enough history (Warmup)
                 tf_minutes = self._parse_timeframe_minutes(timeframe)
-                min_bars_needed = self._compute_min_bars_needed(indicator_params)
+                min_bars_needed = self._compute_min_bars_needed(
+                    indicator_params,
+                    strategy_name=strategy_name,
+                )
                 warmup_progress = {
                     "current_bars": 0,
                     "required_bars": min_bars_needed,
@@ -730,7 +847,10 @@ class SignalExecutor:
             
             # Calculate dynamic warmup period based on indicator parameters
             tf_minutes = self._parse_timeframe_minutes(timeframe)
-            min_bars_needed = self._compute_min_bars_needed(indicator_params)
+            min_bars_needed = self._compute_min_bars_needed(
+                indicator_params,
+                strategy_name=strategy_name,
+            )
 
             if len(df_aggregated) < min_bars_needed:
                 warmup_progress = {

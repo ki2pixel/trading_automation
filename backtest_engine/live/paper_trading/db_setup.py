@@ -103,11 +103,11 @@ SEED_CONFIGS = [
             "length": 45,
             "atr_len": 10,
             "atr_mult": 3.9,
-            "use_rsi": True,
+            "use_rsi_filter": True,
             "rsi_len": 10,
-            "rsi_OB": 76.0,
-            "rsi_OS": 40.0,
-            "use_vol": False
+            "rsi_overbought": 76,
+            "rsi_oversold": 40,
+            "use_volume_filter": False
         }
     },
     {
@@ -135,11 +135,11 @@ SEED_CONFIGS = [
             "length": 25,
             "atr_len": 12,
             "atr_mult": 3.5,
-            "use_rsi": True,
+            "use_rsi_filter": True,
             "rsi_len": 7,
-            "rsi_OB": 80.0,
-            "rsi_OS": 34.0,
-            "use_vol": True
+            "rsi_overbought": 80,
+            "rsi_oversold": 34,
+            "use_volume_filter": True
         }
     },
     {

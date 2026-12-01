@@ -14,6 +14,7 @@ import pandas as pd
 from ..metrics import MetricsInput, compute_metrics
 from ..reports import BacktestRunResult
 from ..configuration import coerce_strategy_parameters, load_strategy_config
+from ._signal_contract import attach_canonical_signals
 
 
 STRATEGY_FILE = (
@@ -190,6 +191,16 @@ def run_3commas_bot(
         bars,
         config,
         compute_full_metrics=compute_full_metrics,
+    )
+
+    # R-7: `bars` must carry the canonical signal columns whatever the metrics
+    # mode. They are produced by the converted module on `state`.
+    attach_canonical_signals(
+        bars,
+        long_entry=state["long_entry"],
+        long_exit=state["long_exit"],
+        short_entry=state["short_entry"],
+        short_exit=state["short_exit"],
     )
 
     if compute_full_metrics:

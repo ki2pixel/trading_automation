@@ -652,3 +652,90 @@ def test_run_ingestor_postgres_read(mock_get_db_conn, mock_get_redis):
         res = get_prices()
         # Should fallback to local JSON cache
         assert res == {"AAPL": 150.0}
+
+
+# =====================================================================
+# R-8 — live_candles_1m retention (30 days, env-overridable)
+# =====================================================================
+
+class TestCandlesRetention:
+    def test_default_retention_is_30_days(self):
+        # Given: no override in the environment
+        from backtest_engine.live.ingestion.base import resolve_candles_retention_days
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LIVE_CANDLES_RETENTION_DAYS", None)
+
+            # When / Then: the default window is 30 days
+            assert resolve_candles_retention_days() == 30
+
+    def test_env_override_is_honoured(self):
+        # Given: an explicit 45-day window
+        from backtest_engine.live.ingestion.base import resolve_candles_retention_days
+
+        with patch.dict(os.environ, {"LIVE_CANDLES_RETENTION_DAYS": "45"}):
+
+            # When / Then
+            assert resolve_candles_retention_days() == 45
+
+    def test_blank_env_falls_back_to_default(self):
+        # Given: a whitespace-only override
+        from backtest_engine.live.ingestion.base import resolve_candles_retention_days
+
+        with patch.dict(os.environ, {"LIVE_CANDLES_RETENTION_DAYS": "   "}):
+
+            # When / Then
+            assert resolve_candles_retention_days() == 30
+
+    def test_non_integer_env_raises(self):
+        # Given: a malformed override
+        from backtest_engine.live.ingestion.base import resolve_candles_retention_days
+
+        with patch.dict(os.environ, {"LIVE_CANDLES_RETENTION_DAYS": "thirty"}):
+
+            # When / Then: fail fast instead of silently keeping the default
+            with pytest.raises(ValueError) as excinfo:
+                resolve_candles_retention_days()
+        assert "LIVE_CANDLES_RETENTION_DAYS must be an integer" in str(excinfo.value)
+        assert "thirty" in str(excinfo.value)
+
+    @pytest.mark.parametrize("raw", ["0", "-1"])
+    def test_non_positive_env_raises(self, raw):
+        # Given: a zero or negative window
+        from backtest_engine.live.ingestion.base import resolve_candles_retention_days
+
+        with patch.dict(os.environ, {"LIVE_CANDLES_RETENTION_DAYS": raw}):
+
+            # When / Then
+            with pytest.raises(ValueError) as excinfo:
+                resolve_candles_retention_days()
+        assert "must be >= 1" in str(excinfo.value)
+
+
+@patch("backtest_engine.live.trading212.ingestor.get_db_connection")
+def test_ingestor_delete_uses_configured_retention(mock_get_db_conn, mock_client):
+    # Given: a 45-day retention override and a mocked database
+    mock_conn = MagicMock()
+    mock_cur = MagicMock()
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+    mock_get_db_conn.return_value.__enter__.return_value = mock_conn
+
+    with patch.dict(
+        os.environ,
+        {"DATABASE_URL": "postgresql://mock_url", "LIVE_CANDLES_RETENTION_DAYS": "45"},
+    ):
+        ingestor = Trading212PriceIngestor(mock_client)
+        mock_get_db_conn.reset_mock()
+        mock_cur.execute.reset_mock()
+
+        # When: a price batch is persisted
+        ingestor._write_cache({"AAPL": 150.0})
+
+    # Then: exactly one parameterised DELETE runs with the configured window
+    delete_calls = [
+        call for call in mock_cur.execute.call_args_list
+        if "DELETE FROM live_candles_1m" in call[0][0]
+    ]
+    assert len(delete_calls) == 1
+    assert "make_interval(days => %s)" in delete_calls[0][0][0]
+    assert delete_calls[0][0][1] == (45,)
