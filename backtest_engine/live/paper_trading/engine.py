@@ -5,9 +5,11 @@ from datetime import datetime
 import logging
 import threading
 from decimal import Decimal
-from backtest_engine.live.utils import is_market_open
+from backtest_engine.live.utils import PeriodicGate, get_eurusd_rate, is_market_open
 
 logger = logging.getLogger("papertrader")
+
+EVAL_PURGE_INTERVAL_SECONDS = 3600.0
 
 #: Rétention (heures) du journal d'évaluations `paper_evaluations` (Anti-Bloat).
 EVAL_RETENTION_HOURS_ENV = "PAPER_EVAL_RETENTION_HOURS"
@@ -43,9 +45,6 @@ def purge_old_evaluations(conn) -> None:
         )
 
 
-from backtest_engine.live.utils import get_eurusd_rate
-
-
 class PaperTradingEngine:
     def __init__(self, db_url=None):
         self.db_url = db_url or os.getenv("DATABASE_URL")
@@ -57,6 +56,7 @@ class PaperTradingEngine:
         self._cycle_lock = threading.Lock()
         self._skipped_cycles = 0  # O1-FIX
         self._clients_warmed_up = False  # O3-FIX
+        self._eval_purge_gate = PeriodicGate(EVAL_PURGE_INTERVAL_SECONDS)
 
         # O3-FIX: Defer broker client init to _warmup_clients()
         self.t212_client = None
@@ -153,6 +153,15 @@ class PaperTradingEngine:
             logger.exception("[PaperTrader] Error getting current time")
         return is_market_open(asset, self.market_hours, current_time=current_time)
 
+    def _commit_with_periodic_eval_purge(self, conn) -> None:
+        """Purge expired evaluations at most once per hour and commit the transaction."""
+        eval_purged = self._eval_purge_gate.is_due()
+        if eval_purged:
+            purge_old_evaluations(conn)
+        conn.commit()
+        if eval_purged:
+            self._eval_purge_gate.record()
+
     def run_cycle(self):
         """Single execution cycle for the paper trader."""
         # O3-FIX: Deferred broker client initialization on first cycle
@@ -182,9 +191,8 @@ class PaperTradingEngine:
                     self.executor.update_portfolio_nav(conn)
                     # 2. Evaluate active strategies and execute signals
                     self.executor.evaluate_and_execute_strategies(conn)
-                    # 3. Clean up old evaluations (Anti-Bloat)
-                    purge_old_evaluations(conn)
-                    conn.commit()
+                    # 3. Clean up old evaluations (Anti-Bloat, throttled to hourly)
+                    self._commit_with_periodic_eval_purge(conn)
                     # 4. Run conversion pipeline (Live mode only)
                     if os.getenv("BYBIT_CONVERSION_ENABLED", "false").lower() == "true":
                         self.executor.run_conversion_pipeline(conn)
@@ -260,8 +268,7 @@ class PaperTradingEngine:
         from backtest_engine.live.connection import get_db_connection
         with get_db_connection() as conn:
             self.executor.update_portfolio_nav(conn)
-            purge_old_evaluations(conn)
-            conn.commit()
+            self._commit_with_periodic_eval_purge(conn)
         logger.debug("[PaperTrader] Fast cycle (NAV) completed.")
 
     def _run_evaluation_cycle(self) -> None:

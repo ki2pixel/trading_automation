@@ -97,6 +97,7 @@ class Trading212PriceIngestor(BasePriceIngestor):
         # ── N1-FIX Phase 1: PostgreSQL (must succeed first, single transaction) ──
         pg_succeeded = False
         retention_days = resolve_candles_retention_days()
+        purge_ran = False
         try:
             try:
                 with get_db_connection() as conn:
@@ -120,11 +121,15 @@ class Trading212PriceIngestor(BasePriceIngestor):
                                     close = EXCLUDED.close;
                             """, (normalized_ticker, price, price, price, price))
 
-                        cur.execute(
-                            "DELETE FROM live_candles_1m WHERE timestamp_minute < NOW() - make_interval(days => %s)",
-                            (retention_days,),
-                        )
+                        purge_ran = self._should_purge_candles()
+                        if purge_ran:
+                            cur.execute(
+                                "DELETE FROM live_candles_1m WHERE timestamp_minute < NOW() - make_interval(days => %s)",
+                                (retention_days,),
+                            )
                         conn.commit()
+                    if purge_ran:
+                        self._mark_candles_purged()
                     pg_succeeded = True
                     print(f"[PriceIngestor] Successfully updated {len(prices)} prices and 1m candles in PostgreSQL.")
             except RuntimeError as re:

@@ -10,7 +10,7 @@ import pandas as pd
 
 import psycopg2
 import requests
-from backtest_engine.live.utils import is_crypto_asset, is_market_open
+from backtest_engine.live.utils import PeriodicGate, is_crypto_asset, is_market_open
 from backtest_engine.live.paper_trading.exceptions import PortfolioUpdateError
 from backtest_engine.live.paper_trading.execution_guards import (
     resolve_max_entry_price,
@@ -81,6 +81,9 @@ class SignalExecutor:
         self._eval_buffer: list[tuple] = []  # A-02: batch evaluation inserts
         self._strategy_result_cache: Dict[tuple, tuple] = {}  # A-03: (asset, tf, bar_ts) -> (bar_ts, run_result)
         self._margin_simulator = None  # PT-18: cached UTAMarginSimulator
+        self._market_closed_log_gate = PeriodicGate(self._MARKET_CLOSED_LOG_INTERVAL_SECONDS)
+        self._nav_heartbeat_gate = PeriodicGate(self._NAV_HEARTBEAT_INTERVAL_SECONDS)
+        self._last_nav_snapshot: Optional[Tuple[Decimal, Decimal]] = None
 
     @property
     def t212_client(self) -> Any:
@@ -143,6 +146,8 @@ class SignalExecutor:
         return int(tf)
 
     _AVT_STRATEGY_NAME = "adaptive_volatility_trend"
+    _MARKET_CLOSED_LOG_INTERVAL_SECONDS = 1800.0
+    _NAV_HEARTBEAT_INTERVAL_SECONDS = 300.0
     _AVT_PRESET_WARMUP_LENGTHS: Dict[str, int] = {
         "Conservative": 30,
         "Aggressive": 12,
@@ -387,6 +392,36 @@ class SignalExecutor:
                     break
         return bybit_balance
 
+    def _maybe_persist_nav_totals(
+        self,
+        cur: Any,
+        conn: Any,
+        t212_nav: Decimal,
+        bybit_nav: Decimal,
+        *,
+        force_write: bool,
+    ) -> None:
+        """Persist NAV totals only when values/positions changed or the 5m heartbeat is due."""
+        snapshot = (t212_nav, bybit_nav)
+        should_update = (
+            force_write
+            or self._last_nav_snapshot != snapshot
+            or self._nav_heartbeat_gate.is_due()
+        )
+        if should_update:
+            cur.execute(
+                "UPDATE paper_portfolio_balance SET total_nav = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'trading212'",
+                (t212_nav,),
+            )
+            cur.execute(
+                "UPDATE paper_portfolio_balance SET total_nav = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'bybit'",
+                (bybit_nav,),
+            )
+        conn.commit()
+        if should_update:
+            self._last_nav_snapshot = snapshot
+            self._nav_heartbeat_gate.record()
+
     def update_portfolio_nav(self, conn: Any) -> None:
         """
         Update the total NAV of the portfolio based on current prices of positions
@@ -426,12 +461,14 @@ class SignalExecutor:
                             logger.warning("[PaperTrader] Failed to fetch account summary from %s API: %s", source.upper(), api_err)
 
             with conn.cursor() as cur:
+                cash_updated = False
                 # Apply Trading 212 balance if fetched
                 if t212_balance is not None:
                     cur.execute(
                         "UPDATE paper_portfolio_balance SET paper_cash_balance = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'trading212'",
                         (t212_balance,)
                     )
+                    cash_updated = True
 
                 # Apply Bybit balance if fetched
                 if bybit_balance is not None and bybit_balance > 0:
@@ -439,6 +476,7 @@ class SignalExecutor:
                         "UPDATE paper_portfolio_balance SET paper_cash_balance = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'bybit'",
                         (bybit_balance,)
                     )
+                    cash_updated = True
 
                 # Fetch cash and secured balances for both ecosystems
                 cur.execute("SELECT source, paper_cash_balance, secured_balance FROM paper_portfolio_balance")
@@ -462,9 +500,13 @@ class SignalExecutor:
                 bybit_nav += bybit_secured * eurusd_rate
 
                 if not positions:
-                    cur.execute("UPDATE paper_portfolio_balance SET total_nav = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'trading212'", (t212_nav,))
-                    cur.execute("UPDATE paper_portfolio_balance SET total_nav = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'bybit'", (bybit_nav,))
-                    conn.commit()
+                    self._maybe_persist_nav_totals(
+                        cur,
+                        conn,
+                        t212_nav,
+                        bybit_nav,
+                        force_write=cash_updated,
+                    )
                     return
 
                 # ── Batched price resolution ──────────────────────────────────
@@ -561,10 +603,16 @@ class SignalExecutor:
                             "UPDATE paper_positions SET current_price = %s, pnl = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
                             position_updates,
                         )
+                else:
+                    position_updates = []
 
-                cur.execute("UPDATE paper_portfolio_balance SET total_nav = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'trading212'", (t212_nav,))
-                cur.execute("UPDATE paper_portfolio_balance SET total_nav = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'bybit'", (bybit_nav,))
-                conn.commit()
+                self._maybe_persist_nav_totals(
+                    cur,
+                    conn,
+                    t212_nav,
+                    bybit_nav,
+                    force_write=cash_updated or bool(position_updates),
+                )
         except psycopg2.Error as e:
             logger.exception("[PaperTrader] Database error updating NAV")
             conn.rollback()
@@ -777,16 +825,21 @@ class SignalExecutor:
             position_row = active_positions.get((asset.lower(), strategy_name, timeframe))
             has_position = position_row is not None
             
-            # Check market hours — log MARKET_CLOSED instead of silently skipping
+            # Check market hours — throttle MARKET_CLOSED logs off-session (30 min)
             # A-07: Use pre-computed market_open_status map
+            closed_gate_key = (config_id, has_position)
             if not market_open_status.get(asset, False):
-                self.log_evaluation(
-                    strategy_name, asset, timeframe,
-                    price=None, signal_type='EXIT' if has_position else 'ENTRY',
-                    signal_triggered=False, status='MARKET_CLOSED',
-                    fail_reason='Market is closed'
-                )
+                if self._market_closed_log_gate.is_due(closed_gate_key):
+                    self.log_evaluation(
+                        strategy_name, asset, timeframe,
+                        price=None, signal_type='EXIT' if has_position else 'ENTRY',
+                        signal_triggered=False, status='MARKET_CLOSED',
+                        fail_reason='Market is closed'
+                    )
+                    self._market_closed_log_gate.record(closed_gate_key)
                 continue
+            self._market_closed_log_gate.reset((config_id, False))
+            self._market_closed_log_gate.reset((config_id, True))
                 
             source = 'bybit' if is_crypto_asset(asset) else 'trading212'
             

@@ -6,6 +6,7 @@ import logging
 from decimal import Decimal
 from datetime import datetime
 import datetime as dt
+from typing import Callable, Hashable
 
 logger = logging.getLogger("papertrader")
 
@@ -217,4 +218,40 @@ def get_eurusd_rate(conn=None):
         _eurusd_cache_expiry = current_time + 600.0  # 10 minutes TTL
 
     return rate
+
+
+class PeriodicGate:
+    """Thread-safe monotonic cooldown gate for periodic live tasks and logs."""
+
+    def __init__(
+        self,
+        interval_seconds: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if interval_seconds < 0:
+            raise ValueError(f"interval_seconds must be >= 0, got {interval_seconds}")
+        self._interval_seconds: float = float(interval_seconds)
+        self._clock: Callable[[], float] = clock
+        self._last_run_by_key: dict[Hashable, float] = {}
+        self._lock = threading.Lock()
+
+    def is_due(self, key: Hashable = None) -> bool:
+        """Return True on first check or once interval_seconds has elapsed since record()."""
+        if self._interval_seconds == 0:
+            return True
+        with self._lock:
+            last = self._last_run_by_key.get(key)
+            if last is None:
+                return True
+            return (self._clock() - last) >= self._interval_seconds
+
+    def record(self, key: Hashable = None) -> None:
+        """Record successful execution time for key."""
+        with self._lock:
+            self._last_run_by_key[key] = self._clock()
+
+    def reset(self, key: Hashable = None) -> None:
+        """Clear recorded timestamp for key so the next event fires immediately."""
+        with self._lock:
+            self._last_run_by_key.pop(key, None)
 

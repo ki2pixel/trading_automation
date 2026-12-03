@@ -159,11 +159,15 @@ class BybitPriceIngestor(BasePriceIngestor):
                                         close = EXCLUDED.close;
                                 """, (symbol_lower, dt, o, h, l, c))
 
-                            cur.execute(
-                                "DELETE FROM live_candles_1m WHERE ticker = %s AND timestamp_minute < NOW() - make_interval(days => %s)",
-                                (symbol_lower, retention_days),
-                            )
+                            purge_ran = self._should_purge_candles(symbol_lower)
+                            if purge_ran:
+                                cur.execute(
+                                    "DELETE FROM live_candles_1m WHERE ticker = %s AND timestamp_minute < NOW() - make_interval(days => %s)",
+                                    (symbol_lower, retention_days),
+                                )
                         conn.commit()
+                        if purge_ran:
+                            self._mark_candles_purged(symbol_lower)
                         # PT-04: Stage Redis write ONLY after successful PG commit
                         staged_redis.append((f"price:{symbol_lower}", price_payload))
                 except Exception as pg_err:

@@ -468,7 +468,7 @@ async def get_candles(ticker: str, limit: int = 1000):
             rows = await conn.fetch(
                 "SELECT timestamp_minute, open, high, low, close "
                 "FROM live_candles_1m "
-                "WHERE LOWER(ticker) = LOWER($1) "
+                "WHERE ticker = LOWER($1) "
                 "ORDER BY timestamp_minute DESC "
                 "LIMIT $2",
                 ticker, limit,
@@ -818,7 +818,7 @@ async def get_performance_metrics(ticker: str):
             candle_rows = await conn.fetch(
                 "SELECT timestamp_minute, open, high, low, close "
                 "FROM live_candles_1m "
-                "WHERE LOWER(ticker) = LOWER($1) "
+                "WHERE ticker = LOWER($1) "
                 "ORDER BY timestamp_minute DESC "
                 "LIMIT 5000",
                 ticker

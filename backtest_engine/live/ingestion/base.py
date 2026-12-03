@@ -1,10 +1,13 @@
 from abc import ABC, abstractmethod
 import os
-from typing import Dict
+from typing import Dict, Hashable, Optional
+
+from backtest_engine.live.utils import PeriodicGate
 
 
 CANDLES_RETENTION_DAYS_ENV = "LIVE_CANDLES_RETENTION_DAYS"
 DEFAULT_CANDLES_RETENTION_DAYS = 30
+CANDLES_PURGE_INTERVAL_SECONDS = 3600.0
 
 
 def resolve_candles_retention_days() -> int:
@@ -30,6 +33,21 @@ def resolve_candles_retention_days() -> int:
 
 class BasePriceIngestor(ABC):
     """Base class defining the contract for real-time price ingestors."""
+
+    _candles_purge_gate: Optional[PeriodicGate] = None
+
+    def _get_candles_purge_gate(self) -> PeriodicGate:
+        if self._candles_purge_gate is None:
+            self._candles_purge_gate = PeriodicGate(CANDLES_PURGE_INTERVAL_SECONDS)
+        return self._candles_purge_gate
+
+    def _should_purge_candles(self, key: Hashable = None) -> bool:
+        """Return True when the hourly `live_candles_1m` retention delete is due."""
+        return self._get_candles_purge_gate().is_due(key)
+
+    def _mark_candles_purged(self, key: Hashable = None) -> None:
+        """Record a committed `live_candles_1m` retention delete."""
+        self._get_candles_purge_gate().record(key)
 
     @abstractmethod
     def poll_and_cache(self) -> Dict[str, float]:

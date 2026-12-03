@@ -697,11 +697,7 @@ def init_db():
                         PRIMARY KEY (ticker, timestamp_minute)
                     );
                 """)
-                # Performance index for eval cycle candle fetch (DESC scan)
-                cur.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_live_candles_1m_ticker_ts_desc
-                    ON live_candles_1m (ticker, timestamp_minute DESC);
-                """)
+                # Note: PRIMARY KEY (ticker, timestamp_minute) already serves both ASC and Backward DESC scans.
 
                 # 6. Create Evaluations table
                 cur.execute("""
@@ -948,6 +944,18 @@ def init_db():
                     cur.execute("""
                         INSERT INTO schema_version (version, description)
                         VALUES (4, 'exit_reason ajouté à paper_transactions pour la traçabilité des sorties.')
+                        ON CONFLICT (version) DO NOTHING;
+                    """)
+
+                # Version 5: drop redundant DESC index covered by PRIMARY KEY (ticker, timestamp_minute)
+                cur.execute("SELECT EXISTS (SELECT 1 FROM schema_version WHERE version = 5)")
+                v5_applied = cur.fetchone()[0]
+
+                if not v5_applied:
+                    cur.execute("DROP INDEX IF EXISTS idx_live_candles_1m_ticker_ts_desc")
+                    cur.execute("""
+                        INSERT INTO schema_version (version, description)
+                        VALUES (5, 'Suppression de index redondant idx_live_candles_1m_ticker_ts_desc couvert par la cle primaire.')
                         ON CONFLICT (version) DO NOTHING;
                     """)
 
