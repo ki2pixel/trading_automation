@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from typing import Any, Dict, Literal, Tuple
 from pydantic import BaseModel, Field
@@ -5,7 +6,7 @@ from pydantic import BaseModel, Field
 import sys
 import os
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', '..'))
-from backtest_engine.indicators.momentum_based_zigzag import MomentumBasedZigZagIndicator
+from backtest_engine.indicators.momentum_based_zigzag import momentum_based_zigzag_apply
 
 class MomentumBasedZigZagStrategyConfig(BaseModel):
     rsi_period: int = 14
@@ -33,19 +34,18 @@ def run_momentum_based_zigzag_strategy(df: pd.DataFrame, config: MomentumBasedZi
     low = df['low']
     close = df['close']
 
-    # Compute signals using our Numba IndicatorFactory
-    mbzz = MomentumBasedZigZagIndicator.run(
+    # Compute signals directly via Numba helper (avoids eager VectorBT import)
+    gl, gs, _, _, _ = momentum_based_zigzag_apply(
         high, low, close,
         rsi_period=config.rsi_period,
         qqe_factor=config.qqe_factor,
         rsi_smoothing=config.rsi_smoothing,
         ob=config.ob,
-        os=config.os
+        os=config.os,
     )
 
-    # Convert vectors to arrays
-    long_entry = mbzz.bullish_signal.to_numpy()
-    short_entry = mbzz.bearish_signal.to_numpy()
+    long_entry = np.asarray(gl, dtype=bool)
+    short_entry = np.asarray(gs, dtype=bool)
 
     df['long_entry'] = long_entry
     df['short_entry'] = short_entry

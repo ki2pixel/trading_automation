@@ -38,6 +38,9 @@ RUN chmod -R 755 /app
 RUN mkdir -p /app/cache
 
 # Default environment variables
+ENV MALLOC_ARENA_MAX=2
+ENV MALLOC_MMAP_THRESHOLD_=131072
+ENV PAPER_TRADER_EVAL_WORKERS=1
 ENV T212_PRICE_CACHE_PATH=/app/cache/t212_prices.json
 ENV PORT=8080
 ENV T212_INGESTOR_MODE=worker

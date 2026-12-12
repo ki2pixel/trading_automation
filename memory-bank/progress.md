@@ -4,6 +4,14 @@
 
 ## Tâches Terminées
 
+- [x] [2026-12-12 19:31:12] - **Lot P2 optimisation mémoire `live_paper_trading` (`perf/paper-trader-memory-p0`, en attente de validation avant commit/push)** :
+  - Fenêtrage SQL par actif (`_build_candle_fetch_query` via `unnest` multi-fenêtres ou `ANY` uniforme), construction directe NumPy `float64` UTC (`_candles_to_1m_dataframe`), normalisation `'h'` sans `FutureWarning` (`_normalize_resample_rule`), suppression de `iloc[-2]` mort, `trim_process_heap()` (`malloc_trim(0)` dans `backtest_engine/live/utils.py`) et `ENV MALLOC_MMAP_THRESHOLD_=131072` (`Dockerfile`).
+- [x] [2026-12-12 19:20:55] - **Lot P1 optimisation mémoire `live_paper_trading` (`perf/paper-trader-memory-p0`, en attente de validation avant commit/push)** :
+  - `requirements-live.txt` allégé (retrait `vectorbt` et `plotly`), `StrategyRegistry` & `backtest_engine/strategies/__init__.py` paresseux thread-safe, chargement paresseux PEP 562 des `IndicatorFactory` (`backtest_engine/indicators/_vbt_lazy.py` + 7 indicateurs), bascule des 7 adaptateurs Pine vers `apply_*` / `momentum_based_zigzag_apply`, et purge sélective `clear_loaded_feature_caches()` + `gc.collect()` conditionnel dans `SignalExecutor`.
+  - Tests : `tests/test_memory_p1_optimization.py` (`20 passed`, isolation zéro `vectorbt`/`plotly`, parité numérique des 7 adaptateurs).
+- [x] [2026-12-12 19:10:09] - **Lot P0 optimisation mémoire `live_paper_trading` (`perf/paper-trader-memory-p0`, en attente de validation utilisateur avant commit/push)** :
+  - `_strategy_result_cache` réduit à `(last_closed_time, (long_entry, long_exit))` avec clé `(strategy, asset.lower(), timeframe, params_sig)`, remplacement sur place, éviction FIFO à `128`, suppression immédiate de `run_result`, partage `_df_1m_cache`, exécution séquentielle par défaut (`PAPER_TRADER_EVAL_WORKERS=1`) et `MALLOC_ARENA_MAX=2` (`Dockerfile` + `.env.template`).
+  - Tests : `tests/test_memory_p0_optimization.py` + suite ciblée (`124 passed`, 100 % couverture lignes/branches P0).
 - [x] [2026-12-12 18:36:00] - **Diagnostic SRE 503 UptimeRobot & durcissement health/keep-alive (`fix/health-keepalive-hardening`)** :
   - Cause racine confirmée : recyclages de conteneurs Render Free (`SIGTERM`, `11/12 17:19Z` et `12/12 01:16Z`) suivis d'échecs de réveil sur sondes `HEAD` (`X-Render-Routing: hibernate-wake-error`) ; reprise sur `GET /keep-alive`. 4 OOMKills `512Mi` distincts relevés sur `live_paper_trading` en séance actions (`08–11/12`).
   - Correctifs : `build_safe_error_response` / `handle_http_or_internal_exception` dans `backtest_engine/live/utils.py`, `Cache-Control: no-store` et `@app.api_route(GET, HEAD)` sur `/health` et `/keep-alive`, Redis timeout 2 s non-bloquant + `proxy_headers=True` sur `run_ingestor.py`, routes `async def` sur `run_paper_trader.py`, runbook `docs/live_and_paper_trading/render_monitoring_runbook.md` et tests `tests/test_keep_alive.py` (`111 passed`).

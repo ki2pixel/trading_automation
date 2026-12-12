@@ -1,8 +1,9 @@
 import numpy as np
 import pandas as pd
-import vectorbt as vbt
-from numba import njit
 import math
+from typing import Any
+from numba import njit
+from ._vbt_lazy import resolve_indicator_factory
 
 @njit(cache=True)
 def gpdf(x, m, s):
@@ -153,19 +154,27 @@ def apply_hmm_regime_filter(high, low, close, obs_len=14, stat_len=28, mu_k=1.5,
     else:
         return _hmm_regime_filter_2d_nb(obs, sigma, obs_len, stat_len, mu_k, stick, confirm_bars, dom_thresh)
 
-HMMRegimeFilter = vbt.IndicatorFactory(
-    class_name="HMMRegimeFilter",
-    short_name="HMM",
-    input_names=["high", "low", "close"],
-    param_names=["obs_len", "stat_len", "mu_k", "stick", "confirm_bars", "dom_thresh"],
-    output_names=["official_state", "prob_up", "prob_range", "prob_down"]
-).from_apply_func(
-    apply_hmm_regime_filter,
-    obs_len=14,
-    stat_len=28,
-    mu_k=1.5,
-    stick=0.9,
-    confirm_bars=2,
-    dom_thresh=0.5,
-    keep_pd=True
-)
+def __getattr__(name: str) -> Any:
+    """Lazily build ``HMMRegimeFilter`` only when requested (keeps VectorBT optional)."""
+    return resolve_indicator_factory(
+        globals(),
+        name,
+        "HMMRegimeFilter",
+        dict(
+            class_name="HMMRegimeFilter",
+            short_name="HMM",
+            input_names=["high", "low", "close"],
+            param_names=["obs_len", "stat_len", "mu_k", "stick", "confirm_bars", "dom_thresh"],
+            output_names=["official_state", "prob_up", "prob_range", "prob_down"],
+        ),
+        apply_hmm_regime_filter,
+        dict(
+            obs_len=14,
+            stat_len=28,
+            mu_k=1.5,
+            stick=0.9,
+            confirm_bars=2,
+            dom_thresh=0.5,
+            keep_pd=True,
+        ),
+    )

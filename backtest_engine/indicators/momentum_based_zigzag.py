@@ -1,7 +1,7 @@
 import numpy as np
-import vectorbt as vbt
 from numba import njit
-from typing import Tuple
+from typing import Any, Tuple
+from ._vbt_lazy import resolve_indicator_factory
 
 @njit(cache=True)
 def calc_rma_numba_2d(src: np.ndarray, length: int) -> np.ndarray:
@@ -311,18 +311,26 @@ def momentum_based_zigzag_apply(high, low, close, rsi_period=14, qqe_factor=4.23
 
     return gl, gs, zz, sll, sls
 
-MomentumBasedZigZagIndicator = vbt.IndicatorFactory(
-    class_name="MomentumBasedZigZag",
-    short_name="MBZZ",
-    input_names=["high", "low", "close"],
-    param_names=["rsi_period", "qqe_factor", "rsi_smoothing", "ob", "os"],
-    output_names=["bullish_signal", "bearish_signal", "zigzag", "stoploss_long", "stoploss_short"]
-).from_apply_func(
-    momentum_based_zigzag_apply,
-    rsi_period=14,
-    qqe_factor=4.238,
-    rsi_smoothing=5,
-    ob=80.0,
-    os=20.0,
-    keep_pd=True
-)
+def __getattr__(name: str) -> Any:
+    """Lazily build ``MomentumBasedZigZagIndicator`` only when requested."""
+    return resolve_indicator_factory(
+        globals(),
+        name,
+        "MomentumBasedZigZagIndicator",
+        dict(
+            class_name="MomentumBasedZigZag",
+            short_name="MBZZ",
+            input_names=["high", "low", "close"],
+            param_names=["rsi_period", "qqe_factor", "rsi_smoothing", "ob", "os"],
+            output_names=["bullish_signal", "bearish_signal", "zigzag", "stoploss_long", "stoploss_short"],
+        ),
+        momentum_based_zigzag_apply,
+        dict(
+            rsi_period=14,
+            qqe_factor=4.238,
+            rsi_smoothing=5,
+            ob=80.0,
+            os=20.0,
+            keep_pd=True,
+        ),
+    )

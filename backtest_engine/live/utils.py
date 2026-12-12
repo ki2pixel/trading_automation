@@ -1,3 +1,5 @@
+import ctypes
+import ctypes.util
 import os
 import json
 import time
@@ -307,4 +309,45 @@ def handle_http_or_internal_exception(
             headers=getattr(exc, "headers", None),
         )
     return build_safe_error_response(exc, request, error_logger=error_logger)
+
+
+_MALLOC_TRIM_UNRESOLVED = object()
+_MALLOC_TRIM_LOCK = threading.Lock()
+_malloc_trim_fn: Any = _MALLOC_TRIM_UNRESOLVED
+
+
+def _resolve_malloc_trim() -> Any:
+    """Resolve glibc's ``malloc_trim`` once (returns ``None`` on non-glibc hosts)."""
+    global _malloc_trim_fn
+    if _malloc_trim_fn is not _MALLOC_TRIM_UNRESOLVED:
+        return _malloc_trim_fn
+
+    with _MALLOC_TRIM_LOCK:
+        if _malloc_trim_fn is not _MALLOC_TRIM_UNRESOLVED:
+            return _malloc_trim_fn
+        trim_fn = None
+        try:
+            libc_path = ctypes.util.find_library("c")
+            if libc_path:
+                libc = ctypes.CDLL(libc_path)
+                candidate = getattr(libc, "malloc_trim", None)
+                if candidate is not None:
+                    candidate.argtypes = [ctypes.c_size_t]
+                    candidate.restype = ctypes.c_int
+                    trim_fn = candidate
+        except (OSError, AttributeError, ValueError):
+            trim_fn = None
+        _malloc_trim_fn = trim_fn
+        return _malloc_trim_fn
+
+
+def trim_process_heap() -> bool:
+    """Release freed glibc heap arenas back to the OS kernel when available."""
+    trim_fn = _resolve_malloc_trim()
+    if trim_fn is None:
+        return False
+    try:
+        return bool(trim_fn(0))
+    except (OSError, ctypes.ArgumentError):
+        return False
 

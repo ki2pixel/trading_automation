@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 import sys
 import os
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', '..'))
-from backtest_engine.indicators.adaptive_trend_classification import AdaptiveTrend
+from backtest_engine.indicators.adaptive_trend_classification import apply_adaptive_trend
 
 class AdaptiveTrendClassificationStrategyConfig(BaseModel):
     # Strategy parameters
@@ -47,18 +47,15 @@ class AdaptiveTrendClassificationStrategyConfig(BaseModel):
 def run_adaptive_trend_classification_strategy(df: pd.DataFrame, config: AdaptiveTrendClassificationStrategyConfig) -> Tuple[pd.DataFrame, pd.DataFrame]:
     close = df['close']
 
-    # Compute vectorized signals using our IndicatorFactory
-    atc = AdaptiveTrend.run(
+    # Compute vectorized signals directly via Numba helper without importing VectorBT
+    _, direction = apply_adaptive_trend(
         close,
         La=config.La, De=config.De, cutout=config.cutout, robustness=config.robustness,
         Long_threshold=config.Long_threshold, Short_threshold=config.Short_threshold,
         ema_len=config.ema_len, ema_w=config.ema_w, hull_len=config.hull_len, hma_w=config.hma_w,
         wma_len=config.wma_len, wma_w=config.wma_w, dema_len=config.dema_len, dema_w=config.dema_w,
-        lsma_len=config.lsma_len, lsma_w=config.lsma_w, kama_len=config.kama_len, kama_w=config.kama_w
+        lsma_len=config.lsma_len, lsma_w=config.lsma_w, kama_len=config.kama_len, kama_w=config.kama_w,
     )
-
-    # Convert vectors to arrays
-    direction = atc.direction.to_numpy()
 
     # Generate entry and exit signals
     # direction == 1 -> Long

@@ -8,7 +8,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 from typing import Dict, Any, Tuple
 
-from backtest_engine.indicators.lorentzian_classification import LorentzianClassification
+from backtest_engine.indicators.lorentzian_classification import apply_lorentzian_classification
 
 
 class LorentzianClassificationStrategyConfig(BaseModel):
@@ -78,7 +78,7 @@ def run_lorentzian_classification_strategy(
     Returns:
         Tuple of (long_entry, short_entry, long_exit, short_exit, indicators).
     """
-    indicator = LorentzianClassification.run(
+    prediction_arr, signal_arr, sl_arr, ss_arr, el_arr, es_arr = apply_lorentzian_classification(
         high=df["high"],
         low=df["low"],
         close=df["close"],
@@ -113,19 +113,25 @@ def run_lorentzian_classification_strategy(
         use_dynamic_exits=config.use_dynamic_exits,
     )
 
-    # Extract signals directly from indicator outputs
-    start_long = indicator.start_long.astype(bool)
-    start_short = indicator.start_short.astype(bool)
-    end_long = indicator.end_long.astype(bool)
-    end_short = indicator.end_short.astype(bool)
+    prediction_s = pd.Series(prediction_arr, index=df.index)
+    signal_s = pd.Series(signal_arr, index=df.index)
+    start_long_s = pd.Series(sl_arr, index=df.index)
+    start_short_s = pd.Series(ss_arr, index=df.index)
+    end_long_s = pd.Series(el_arr, index=df.index)
+    end_short_s = pd.Series(es_arr, index=df.index)
+
+    start_long = start_long_s.astype(bool)
+    start_short = start_short_s.astype(bool)
+    end_long = end_long_s.astype(bool)
+    end_short = end_short_s.astype(bool)
 
     indicators = {
-        "prediction": indicator.prediction,
-        "signal": indicator.signal,
-        "start_long": indicator.start_long,
-        "start_short": indicator.start_short,
-        "end_long": indicator.end_long,
-        "end_short": indicator.end_short,
+        "prediction": prediction_s,
+        "signal": signal_s,
+        "start_long": start_long_s,
+        "start_short": start_short_s,
+        "end_long": end_long_s,
+        "end_short": end_short_s,
     }
 
     return start_long, start_short, end_long, end_short, indicators

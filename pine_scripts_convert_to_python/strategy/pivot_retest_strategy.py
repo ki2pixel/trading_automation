@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 import sys
 import os
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', '..'))
-from backtest_engine.indicators.pivot_retest import PivotRetest
+from backtest_engine.indicators.pivot_retest import apply_pivot_retest
 
 class PivotRetestStrategyConfig(BaseModel):
     # Strategy parameters
@@ -31,16 +31,12 @@ def run_pivot_retest_strategy(df: pd.DataFrame, config: PivotRetestStrategyConfi
     low = df['low']
     close = df['close']
 
-    # Compute vectorized signals using our IndicatorFactory
-    pr = PivotRetest.run(
+    # Compute vectorized signals directly via Numba helper without importing VectorBT
+    bullish_signal, bearish_signal = apply_pivot_retest(
         high, low, close,
         pivot_timeframe=config.pivot_timeframe,
-        retest_bars=config.retest_bars
+        retest_bars=config.retest_bars,
     )
-
-    # Convert vectors to arrays
-    bullish_signal = pr.bullish_signal.to_numpy()
-    bearish_signal = pr.bearish_signal.to_numpy()
 
     # Generate entry and exit signals
     # As discussed, we close long positions on short entry, and vice-versa.

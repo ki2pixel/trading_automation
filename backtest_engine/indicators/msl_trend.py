@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
-import vectorbt as vbt
+from typing import Any
+from ._vbt_lazy import resolve_indicator_factory
 
 def apply_msl(
     high: pd.DataFrame,
@@ -47,15 +48,23 @@ def apply_msl(
 
     return np.asarray(state_filled, dtype=np.float64)
 
-MSLTrend = vbt.IndicatorFactory(
-    class_name="MSLTrend",
-    short_name="MSL",
-    input_names=["high", "low", "close"],
-    param_names=["length", "mult"],
-    output_names=["state"]
-).from_apply_func(
-    apply_msl,
-    length=70,
-    mult=1.2,
-    keep_pd=True
-)
+def __getattr__(name: str) -> Any:
+    """Lazily build ``MSLTrend`` only when requested."""
+    return resolve_indicator_factory(
+        globals(),
+        name,
+        "MSLTrend",
+        dict(
+            class_name="MSLTrend",
+            short_name="MSL",
+            input_names=["high", "low", "close"],
+            param_names=["length", "mult"],
+            output_names=["state"],
+        ),
+        apply_msl,
+        dict(
+            length=70,
+            mult=1.2,
+            keep_pd=True,
+        ),
+    )

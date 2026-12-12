@@ -1,7 +1,8 @@
 import numpy as np
 import pandas as pd
-import vectorbt as vbt
+from typing import Any
 from numba import njit
+from ._vbt_lazy import resolve_indicator_factory
 
 
 @njit(cache=True)
@@ -170,15 +171,23 @@ def apply_pivot_retest(
 
     return bullish, bearish
 
-PivotRetest = vbt.IndicatorFactory(
-    class_name="PivotRetest",
-    short_name="PR",
-    input_names=["high", "low", "close"],
-    param_names=["pivot_timeframe", "retest_bars"],
-    output_names=["bullish_signal", "bearish_signal"]
-).from_apply_func(
-    apply_pivot_retest,
-    pivot_timeframe="D",
-    retest_bars=5,
-    keep_pd=True
-)
+def __getattr__(name: str) -> Any:
+    """Lazily build ``PivotRetest`` only when requested."""
+    return resolve_indicator_factory(
+        globals(),
+        name,
+        "PivotRetest",
+        dict(
+            class_name="PivotRetest",
+            short_name="PR",
+            input_names=["high", "low", "close"],
+            param_names=["pivot_timeframe", "retest_bars"],
+            output_names=["bullish_signal", "bearish_signal"],
+        ),
+        apply_pivot_retest,
+        dict(
+            pivot_timeframe="D",
+            retest_bars=5,
+            keep_pd=True,
+        ),
+    )

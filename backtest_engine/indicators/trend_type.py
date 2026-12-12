@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
-import vectorbt as vbt
+from typing import Any
+from ._vbt_lazy import resolve_indicator_factory
 
 def apply_trend_type(
     high: pd.DataFrame,
@@ -70,21 +71,29 @@ def apply_trend_type(
 
     return np.asarray(trend_type, dtype=np.float64)
 
-TrendType = vbt.IndicatorFactory(
-    class_name="TrendType",
-    short_name="TT",
-    input_names=["high", "low", "close"],
-    param_names=["use_atr", "atr_len", "atr_ma_len", "use_adx", "adx_len", "di_len", "adx_lim", "smooth"],
-    output_names=["state"]
-).from_apply_func(
-    apply_trend_type,
-    use_atr=True,
-    atr_len=14,
-    atr_ma_len=20,
-    use_adx=True,
-    adx_len=14,
-    di_len=14,
-    adx_lim=25.0,
-    smooth=3,
-    keep_pd=True
-)
+def __getattr__(name: str) -> Any:
+    """Lazily build ``TrendType`` only when requested."""
+    return resolve_indicator_factory(
+        globals(),
+        name,
+        "TrendType",
+        dict(
+            class_name="TrendType",
+            short_name="TT",
+            input_names=["high", "low", "close"],
+            param_names=["use_atr", "atr_len", "atr_ma_len", "use_adx", "adx_len", "di_len", "adx_lim", "smooth"],
+            output_names=["state"],
+        ),
+        apply_trend_type,
+        dict(
+            use_atr=True,
+            atr_len=14,
+            atr_ma_len=20,
+            use_adx=True,
+            adx_len=14,
+            di_len=14,
+            adx_lim=25.0,
+            smooth=3,
+            keep_pd=True,
+        ),
+    )

@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 import sys
 import os
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', '..'))
-from backtest_engine.indicators.trend_type import TrendType
+from backtest_engine.indicators.trend_type import apply_trend_type
 
 class TrendTypeStrategyConfig(BaseModel):
     # Strategy parameters
@@ -38,9 +38,9 @@ def run_trend_type_strategy(df: pd.DataFrame, config: TrendTypeStrategyConfig) -
     low = df['low']
     close = df['close']
 
-    # Compute vectorized states using our IndicatorFactory
-    tt = TrendType.run(
-        high, low, close,
+    # Compute vectorized states directly without importing VectorBT
+    state_arr = apply_trend_type(
+        high.to_frame(name=0), low.to_frame(name=0), close.to_frame(name=0),
         use_atr=config.use_atr,
         atr_len=config.atr_len,
         atr_ma_len=config.atr_ma_len,
@@ -48,10 +48,8 @@ def run_trend_type_strategy(df: pd.DataFrame, config: TrendTypeStrategyConfig) -
         adx_len=config.adx_len,
         di_len=config.di_len,
         adx_lim=config.adx_lim,
-        smooth=config.smooth
-    )
-
-    state_arr = tt.state.to_numpy()
+        smooth=config.smooth,
+    )[:, 0]
 
     n = len(df)
     long_entry = np.zeros(n, dtype=bool)

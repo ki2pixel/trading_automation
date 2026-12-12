@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 import sys
 import os
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', '..'))
-from backtest_engine.indicators.msl_trend import MSLTrend
+from backtest_engine.indicators.msl_trend import apply_msl
 
 class MSLTrendStrategyConfig(BaseModel):
     # Strategy parameters
@@ -32,14 +32,12 @@ def run_msl_trend_strategy(df: pd.DataFrame, config: MSLTrendStrategyConfig) -> 
     low = df['low']
     close = df['close']
 
-    # Compute vectorized states using our IndicatorFactory
-    msl = MSLTrend.run(
-        high, low, close,
+    # Compute vectorized states directly without importing VectorBT
+    state_arr = apply_msl(
+        high.to_frame(name=0), low.to_frame(name=0), close.to_frame(name=0),
         length=config.length,
-        mult=config.mult
-    )
-
-    state_arr = msl.state.to_numpy()
+        mult=config.mult,
+    )[:, 0]
 
     n = len(df)
     long_entry = np.zeros(n, dtype=bool)

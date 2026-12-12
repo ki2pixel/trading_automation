@@ -1,16 +1,19 @@
+import gc
 import json
 import logging
 import math
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Union, Callable, Dict, Tuple
+import numpy as np
 import pandas as pd
 
 import psycopg2
 import requests
-from backtest_engine.live.utils import PeriodicGate, is_crypto_asset, is_market_open
+from backtest_engine.live.utils import PeriodicGate, is_crypto_asset, is_market_open, trim_process_heap
 from backtest_engine.live.paper_trading.exceptions import PortfolioUpdateError
 from backtest_engine.live.paper_trading.execution_guards import (
     resolve_max_entry_price,
@@ -20,6 +23,28 @@ from backtest_engine.live.paper_trading.execution_guards import (
 )
 
 logger = logging.getLogger("papertrader")
+
+EVAL_WORKERS_ENV = "PAPER_TRADER_EVAL_WORKERS"
+DEFAULT_EVAL_WORKERS = 1
+_STRATEGY_CACHE_MAX_ENTRIES = 128
+
+
+def resolve_eval_workers() -> int:
+    """Resolve the maximum worker count for strategy evaluation cycles.
+
+    Defaults to ``1`` (sequential execution) to avoid concurrent Pandas/Numba
+    working-set spikes and glibc heap fragmentation on 512 MiB instances.
+    """
+    raw = os.getenv(EVAL_WORKERS_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_EVAL_WORKERS
+    try:
+        workers = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{EVAL_WORKERS_ENV} must be an integer, got {raw!r}") from exc
+    if workers < 1:
+        raise ValueError(f"{EVAL_WORKERS_ENV} must be >= 1, got {workers}")
+    return workers
 
 
 def _extract_t212_error_detail(exc: Exception) -> str:
@@ -79,7 +104,8 @@ class SignalExecutor:
         self._broker_simulators: Dict[tuple, Any] = {}
         self._exit_rule_position_ids: Dict[tuple, Any] = {}
         self._eval_buffer: list[tuple] = []  # A-02: batch evaluation inserts
-        self._strategy_result_cache: Dict[tuple, tuple] = {}  # A-03: (asset, tf, bar_ts) -> (bar_ts, run_result)
+        # A-03: (strategy, asset_lower, tf, params_sig) -> (bar_ts, (long_entry, long_exit))
+        self._strategy_result_cache: Dict[Tuple[str, str, str, str], Tuple[Any, Tuple[bool, bool]]] = {}
         self._margin_simulator = None  # PT-18: cached UTAMarginSimulator
         self._market_closed_log_gate = PeriodicGate(self._MARKET_CLOSED_LOG_INTERVAL_SECONDS)
         self._nav_heartbeat_gate = PeriodicGate(self._NAV_HEARTBEAT_INTERVAL_SECONDS)
@@ -623,6 +649,67 @@ class SignalExecutor:
             raise PortfolioUpdateError("Unexpected error updating NAV") from e
 
     @staticmethod
+    def _build_candle_fetch_query(lookback_by_asset: Dict[str, int]) -> Tuple[str, Tuple[Any, ...]]:
+        """Build a single batched SQL query respecting each asset's own lookback window."""
+        if not lookback_by_asset:
+            raise ValueError("lookback_by_asset must not be empty")
+        sorted_items = sorted(lookback_by_asset.items())
+        tickers = [ticker for ticker, _ in sorted_items]
+        windows = [int(mins) for _, mins in sorted_items]
+        distinct_windows = set(windows)
+        if len(distinct_windows) == 1:
+            single_window = windows[0]
+            return (
+                """
+                        SELECT ticker, timestamp_minute, open, high, low, close
+                        FROM live_candles_1m
+                        WHERE ticker = ANY(%s)
+                          AND timestamp_minute >= NOW() - make_interval(mins => %s)
+                        ORDER BY ticker, timestamp_minute ASC
+                    """,
+                (tickers, single_window),
+            )
+        return (
+            """
+                        WITH asset_windows AS (
+                            SELECT ticker, NOW() - make_interval(mins => lookback_mins) AS cutoff_ts
+                            FROM unnest(%s::text[], %s::int[]) AS t(ticker, lookback_mins)
+                        )
+                        SELECT c.ticker, c.timestamp_minute, c.open, c.high, c.low, c.close
+                        FROM live_candles_1m c
+                        JOIN asset_windows w ON c.ticker = w.ticker
+                        WHERE c.timestamp_minute >= w.cutoff_ts
+                        ORDER BY c.ticker, c.timestamp_minute ASC
+                    """,
+            (tickers, windows),
+        )
+
+    @staticmethod
+    def _candles_to_1m_dataframe(candle_rows: list) -> pd.DataFrame:
+        """Convert raw (ts, o, h, l, c) tuples directly into a contiguous float64 UTC DataFrame."""
+        if not candle_rows:
+            empty_index = pd.DatetimeIndex([], tz="UTC", name="timestamp_minute")
+            return pd.DataFrame(columns=["open", "high", "low", "close"], index=empty_index, dtype=np.float64)
+        timestamps = pd.to_datetime([row[0] for row in candle_rows], utc=True).rename("timestamp_minute")
+        ohlc = np.asarray(
+            [(float(row[1]), float(row[2]), float(row[3]), float(row[4])) for row in candle_rows],
+            dtype=np.float64,
+        )
+        df_1m = pd.DataFrame(ohlc, index=timestamps, columns=["open", "high", "low", "close"])
+        del timestamps, ohlc
+        return df_1m
+
+    @staticmethod
+    def _normalize_resample_rule(timeframe: str) -> str:
+        """Normalize strategy timeframe tokens into non-deprecated pandas resample offsets."""
+        if not timeframe or not isinstance(timeframe, str) or not timeframe.strip():
+            raise ValueError(f"timeframe must be a non-empty string, got {timeframe!r}")
+        tf_clean = timeframe.strip().lower()
+        if tf_clean.endswith("m"):
+            return f"{tf_clean[:-1]}min"
+        return tf_clean
+
+    @staticmethod
     def _run_strategy_worker(
         strat_info: Any,
         df_aggregated: pd.DataFrame,
@@ -644,6 +731,58 @@ class SignalExecutor:
             return run_result, None
         except Exception as e:
             return None, e
+
+    @staticmethod
+    def _build_strategy_cache_key(
+        strategy_name: str,
+        asset: str,
+        timeframe: str,
+        indicator_params: Any,
+    ) -> Tuple[str, str, str, str]:
+        """Build a collision-free cache key per strategy, asset, timeframe, and params."""
+        params_sig = json.dumps(indicator_params or {}, sort_keys=True, default=str)
+        return (strategy_name, asset.lower(), timeframe, params_sig)
+
+    @staticmethod
+    def _extract_bar_signals(run_result: Any, last_closed_time: Any) -> Tuple[bool, bool]:
+        """Extract (long_entry, long_exit) booleans for last_closed_time without retaining run_result."""
+        result_bars = run_result.bars
+        last_closed_result = result_bars.loc[last_closed_time]
+        return (
+            bool(last_closed_result.get("long_entry", False)),
+            bool(last_closed_result.get("long_exit", False)),
+        )
+
+    def _record_strategy_outcome(
+        self,
+        config_id: int,
+        cache_key: Tuple[str, str, str, str],
+        last_closed_time: Any,
+        run_result: Any,
+        strat_err: Optional[Exception],
+        parallel_results: Dict[int, Tuple[Optional[Tuple[bool, bool]], Optional[Exception]]],
+    ) -> None:
+        """Extract bar signals immediately and cache only lightweight booleans."""
+        if strat_err is not None or run_result is None:
+            parallel_results[config_id] = (None, strat_err)
+            return
+
+        try:
+            signals = self._extract_bar_signals(run_result, last_closed_time)
+        except Exception as extract_err:
+            parallel_results[config_id] = (None, extract_err)
+            return
+        finally:
+            del run_result
+
+        parallel_results[config_id] = (signals, None)
+        # Replace in-place so stale bar timestamps never accumulate in RAM
+        if cache_key in self._strategy_result_cache:
+            del self._strategy_result_cache[cache_key]
+        self._strategy_result_cache[cache_key] = (last_closed_time, signals)
+        while len(self._strategy_result_cache) > _STRATEGY_CACHE_MAX_ENTRIES:
+            oldest_key = next(iter(self._strategy_result_cache))
+            del self._strategy_result_cache[oldest_key]
 
     def _maybe_reset_exit_rules(self, sim_key: tuple, position_id: Any, broker: Any) -> bool:
         """Réinitialise les règles de sortie à état lors d'un changement de position.
@@ -673,10 +812,11 @@ class SignalExecutor:
         Performance-optimized (P6 instrumented):
         - SQL: timestamp range scan instead of ROW_NUMBER() window
         - Resampling cache: shared (ticker, timeframe) DataFrames
-        - Parallel strategy eval: ThreadPoolExecutor(max_workers=2)
+        - Strategy eval: configurable via PAPER_TRADER_EVAL_WORKERS (sequential default=1)
         - Batch status updates: single executemany + commit
         """
         t_cycle_start = time.monotonic()
+        eval_workers = resolve_eval_workers()
         from backtest_engine.strategy_registry import StrategyRegistry
         from backtest_engine.live.connection import get_redis_client
         redis_client = get_redis_client()
@@ -724,45 +864,42 @@ class SignalExecutor:
             }
         t_after_prefetch = time.monotonic()
             
-        # N-01: Filter configs and extract unique tickers for batch fetching
+        # N-01: Filter configs and extract per-asset calendar lookback windows
         # A-07: Pre-compute is_market_open per asset (avoid duplicate calls in filter + loop)
-        active_assets = set()
+        lookback_by_asset: Dict[str, int] = {}
         market_open_status: Dict[str, bool] = {}
-        max_lookback_minutes = 2000
         for config in configs:
             asset = config[2]
             if asset not in market_open_status:
                 market_open_status[asset] = self.is_market_open(asset)
             if not market_open_status[asset]:
                 continue
-            active_assets.add(asset.lower())
+            asset_lower = asset.lower()
             tf_minutes = self._parse_timeframe_minutes(config[3])
             indicator_params_config = config[9] or {}
             min_bars = self._compute_min_bars_needed(
                 indicator_params_config,
                 strategy_name=config[1],
             )
-            max_lookback_minutes = max(
-                max_lookback_minutes,
+            asset_lookback = max(
+                2000,
                 self._compute_calendar_lookback_minutes(
                     tf_minutes=tf_minutes,
                     min_bars=min_bars,
                     asset=asset,
                 ),
             )
+            prev_lookback = lookback_by_asset.get(asset_lower)
+            if prev_lookback is None or asset_lookback > prev_lookback:
+                lookback_by_asset[asset_lower] = asset_lookback
 
-        # Batch fetch all 1m candles for active assets (P1: timestamp range scan)
+        # Batch fetch all 1m candles for active assets (P2: per-asset sargable range scan)
         candles_by_ticker: Dict[str, list] = {}
-        if active_assets:
+        if lookback_by_asset:
             try:
+                candle_query, candle_params = self._build_candle_fetch_query(lookback_by_asset)
                 with conn.cursor() as cur:
-                    cur.execute("""
-                        SELECT ticker, timestamp_minute, open, high, low, close
-                        FROM live_candles_1m
-                        WHERE ticker = ANY(%s)
-                          AND timestamp_minute >= NOW() - make_interval(mins => %s)
-                        ORDER BY ticker, timestamp_minute ASC
-                    """, (list(active_assets), max_lookback_minutes))
+                    cur.execute(candle_query, candle_params)
                     all_candle_rows = cur.fetchall()
                 
                 for row in all_candle_rows:
@@ -779,6 +916,7 @@ class SignalExecutor:
                     if ticker_lower not in candles_by_ticker:
                         candles_by_ticker[ticker_lower] = []
                     candles_by_ticker[ticker_lower].append((timestamp_val, o, h, l, c))
+                del all_candle_rows
             except psycopg2.Error as db_err:
                 logger.exception("[PaperTrader] Database error batch fetching live_candles_1m")
         t_after_sql = time.monotonic()
@@ -806,14 +944,15 @@ class SignalExecutor:
                 logger.warning("[PaperTrader] Redis mget error for live prices batch: %s", "timeout or connection issue")
 
         # P2: Per-cycle resampling cache — keyed by (ticker_lower, timeframe)
+        _df_1m_cache: Dict[str, pd.DataFrame] = {}
         _resampling_cache: Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame]] = {}
         # P3: Batch status update accumulator — (run_status, warmup_progress_json, last_error, config_id)
         _status_updates: list[tuple] = []
 
-        # ── P4: Pre-compute strategy evaluations in parallel ──────────────────
+        # ── P4: Pre-compute strategy evaluations ─────────────────────────────
         # Build list of configs that need run_function() evaluation
-        _parallel_tasks: list[tuple] = []  # (config_id, strat_info, df_aggregated, overrides, asset, initial_capital_bucket, timeframe, last_closed_time)
-        _parallel_results: Dict[int, Tuple[Any, Optional[Exception]]] = {}  # config_id -> (run_result, error)
+        _parallel_tasks: list[tuple] = []  # (config_id, strat_info, df_aggregated, overrides, asset, initial_capital_bucket, timeframe, last_closed_time, cache_key)
+        _parallel_results: Dict[int, Tuple[Optional[Tuple[bool, bool]], Optional[Exception]]] = {}  # config_id -> ((long_entry, long_exit), error)
         # Pre-built data for configs that pass all pre-eval checks
         _config_precomputed: Dict[int, Tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]] = {}  # config_id -> (df_1m, df_aggregated, last_closed_time)
 
@@ -842,11 +981,13 @@ class SignalExecutor:
             self._market_closed_log_gate.reset((config_id, True))
                 
             source = 'bybit' if is_crypto_asset(asset) else 'trading212'
-            
-            # Fetch 1m candles for this asset from the pre-fetched dict (N-01)
-            candle_rows = candles_by_ticker.get(asset.lower(), [])
-                
-            if len(candle_rows) < 10:
+            asset_lower = asset.lower()
+
+            # Reuse already-converted 1m DataFrame for this asset before checking raw rows
+            df_1m = _df_1m_cache.get(asset_lower)
+            candle_rows = candles_by_ticker.get(asset_lower, []) if df_1m is None else []
+
+            if df_1m is None and len(candle_rows) < 10:
                 # Not enough history (Warmup)
                 tf_minutes = self._parse_timeframe_minutes(timeframe)
                 min_bars_needed = self._compute_min_bars_needed(
@@ -870,25 +1011,20 @@ class SignalExecutor:
                 continue
 
             # P2: Resampling cache — share (df_1m, df_aggregated) across configs with same (ticker, timeframe)
-            resample_key = (asset.lower(), timeframe)
+            resample_key = (asset_lower, timeframe)
             cached_resample = _resampling_cache.get(resample_key)
             if cached_resample is not None:
                 df_1m, df_aggregated = cached_resample
             else:
-                # Convert to DataFrame
-                df_1m = pd.DataFrame(candle_rows, columns=["timestamp_minute", "open", "high", "low", "close"])
-                # Convert prices to floats for VectorBT
-                for col in ["open", "high", "low", "close"]:
-                    df_1m[col] = df_1m[col].astype(float)
-                df_1m.set_index("timestamp_minute", inplace=True)
-                df_1m.index = pd.to_datetime(df_1m.index)
-                if df_1m.index.tzinfo is None:
-                    df_1m.index = df_1m.index.tz_localize('UTC')
-                else:
-                    df_1m.index = df_1m.index.tz_convert('UTC')
-                    
+                if df_1m is None:
+                    # Convert directly to float64 UTC DataFrame once per asset and drop raw tuples
+                    df_1m = self._candles_to_1m_dataframe(candle_rows)
+                    _df_1m_cache[asset_lower] = df_1m
+                    candles_by_ticker.pop(asset_lower, None)
+                    del candle_rows
+
                 # Resample to strategy's timeframe
-                rule = timeframe.replace("m", "min").replace("h", "H")
+                rule = self._normalize_resample_rule(timeframe)
                 df_aggregated = df_1m.resample(rule).agg({
                     "open": "first",
                     "high": "max",
@@ -922,32 +1058,33 @@ class SignalExecutor:
                 )
                 continue
                 
-            # Get latest closed bar (the one before the very last in-progress bar)
-            last_closed_bar = df_aggregated.iloc[-2]
+            # Get latest closed bar timestamp (before the still-forming bar)
             last_closed_time = df_aggregated.index[-2]
             
             # Skip if this config's last closed bar timestamp has not changed (N-10)
             if self._last_eval_timestamps.get(config_id) == last_closed_time:
                 continue
             
-            # P4: Queue for parallel strategy evaluation
+            # P4: Queue for strategy evaluation
             try:
                 strat_info = StrategyRegistry.get(strategy_name)
 
-                # A-03/A-04: Check cache for previously computed result on same (asset, tf, bar_ts)
-                cache_key = (asset.lower(), timeframe, last_closed_time)
+                # A-03/A-04: Check lightweight boolean cache for (strategy, asset, tf, params)
+                cache_key = self._build_strategy_cache_key(
+                    strategy_name, asset, timeframe, indicator_params,
+                )
                 cached = self._strategy_result_cache.get(cache_key)
                 if cached is not None and cached[0] == last_closed_time:
-                    # Cache hit — store precomputed result directly
+                    # Cache hit — store precomputed boolean signals directly
                     _parallel_results[config_id] = (cached[1], None)
                     _config_precomputed[config_id] = (df_1m, df_aggregated, last_closed_time)
                     logger.debug("[SignalExecutor] Cache hit for %s/%s @ %s", asset, timeframe, last_closed_time)
                 else:
-                    # Parse config overrides and queue for parallel execution
+                    # Parse config overrides and queue for evaluation
                     overrides = strat_info.overrides_from_mapping_function(indicator_params)
                     _parallel_tasks.append((
                         config_id, strat_info, df_aggregated, overrides,
-                        asset, float(initial_capital_bucket), timeframe, last_closed_time,
+                        asset, float(initial_capital_bucket), timeframe, last_closed_time, cache_key,
                     ))
                     _config_precomputed[config_id] = (df_1m, df_aggregated, last_closed_time)
             except Exception as strat_err:
@@ -964,44 +1101,48 @@ class SignalExecutor:
 
         t_after_preprocess = time.monotonic()
 
-        # ── P4: Execute strategy run_function() calls in parallel ──────────
+        # ── P4: Execute strategy run_function() calls (sequential by default on 512MiB) ──
+        _ran_strategy_evals = bool(_parallel_tasks)
         if _parallel_tasks:
-            max_workers = min(2, len(_parallel_tasks))  # Capped for 0.5 CPU Render
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = {
-                    pool.submit(
-                        self._run_strategy_worker,
-                        task[1],   # strat_info
-                        task[2],   # df_aggregated
-                        task[3],   # overrides
-                        task[4],   # asset
-                        task[5],   # initial_capital_bucket
-                        task[6],   # timeframe
-                    ): task
-                    for task in _parallel_tasks
-                }
-                for future in as_completed(futures):
-                    task = futures[future]
-                    config_id_f = task[0]
-                    last_closed_time_f = task[7]
-                    try:
-                        run_result, strat_err = future.result()
-                        _parallel_results[config_id_f] = (run_result, strat_err)
-                        # Update strategy result cache on success
-                        if run_result is not None and strat_err is None:
-                            asset_f = task[4]
-                            timeframe_f = task[6]
-                            cache_key_f = (asset_f.lower(), timeframe_f, last_closed_time_f)
-                            self._strategy_result_cache[cache_key_f] = (last_closed_time_f, run_result)
-                    except Exception as exec_err:
-                        _parallel_results[config_id_f] = (None, exec_err)
-
-            # Periodic cache cleanup: evict entries older than 5 minutes
-            if len(self._strategy_result_cache) > 50:
-                stale = [k for k, v in self._strategy_result_cache.items()
-                          if (pd.Timestamp.now(tz='UTC') - v[0]).total_seconds() > 300]
-                for k in stale:
-                    del self._strategy_result_cache[k]
+            max_workers = min(eval_workers, len(_parallel_tasks))
+            if max_workers <= 1:
+                for task in _parallel_tasks:
+                    config_id_f, strat_info_f, df_agg_f, overrides_f, asset_f, cap_f, tf_f, last_closed_time_f, cache_key_f = task
+                    run_result, strat_err = self._run_strategy_worker(
+                        strat_info_f, df_agg_f, overrides_f, asset_f, cap_f, tf_f,
+                    )
+                    self._record_strategy_outcome(
+                        config_id_f, cache_key_f, last_closed_time_f,
+                        run_result, strat_err, _parallel_results,
+                    )
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = {
+                        pool.submit(
+                            self._run_strategy_worker,
+                            task[1],   # strat_info
+                            task[2],   # df_aggregated
+                            task[3],   # overrides
+                            task[4],   # asset
+                            task[5],   # initial_capital_bucket
+                            task[6],   # timeframe
+                        ): task
+                        for task in _parallel_tasks
+                    }
+                    for future in as_completed(futures):
+                        task = futures[future]
+                        config_id_f = task[0]
+                        last_closed_time_f = task[7]
+                        cache_key_f = task[8]
+                        try:
+                            run_result, strat_err = future.result()
+                        except Exception as exec_err:
+                            run_result, strat_err = None, exec_err
+                        self._record_strategy_outcome(
+                            config_id_f, cache_key_f, last_closed_time_f,
+                            run_result, strat_err, _parallel_results,
+                        )
+            StrategyRegistry.clear_loaded_feature_caches()
 
         t_after_strat_eval = time.monotonic()
 
@@ -1024,8 +1165,8 @@ class SignalExecutor:
             if parallel_result is None:
                 continue  # Should not happen, but defensive guard
 
-            run_result, strat_err = parallel_result
-            if strat_err is not None:
+            signals, strat_err = parallel_result
+            if strat_err is not None or signals is None:
                 logger.exception(f"[PaperTrader] Error running strategy {strategy_name} for {asset}: {strat_err}")
                 # P3: Defer status update to batch flush
                 _status_updates.append(('error', None, str(strat_err), config_id))
@@ -1037,33 +1178,13 @@ class SignalExecutor:
                 )
                 continue
 
-            try:
-                # Check signals on the last closed bar
-                result_bars = run_result.bars
-                
-                # Find the index corresponding to our last closed bar
-                last_closed_result = result_bars.loc[last_closed_time]
-                
-                long_entry_signal = bool(last_closed_result.get('long_entry', False))
-                long_exit_signal = bool(last_closed_result.get('long_exit', False))
-                
-                # P3: Defer status update to batch flush
-                _status_updates.append(('active', None, None, config_id))
-                
-                # Update last evaluated timestamp
-                self._last_eval_timestamps[config_id] = last_closed_time
-                
-            except Exception as strat_err:
-                logger.exception(f"[PaperTrader] Error extracting signals for {strategy_name}/{asset}")
-                # P3: Defer status update to batch flush
-                _status_updates.append(('error', None, str(strat_err), config_id))
-                self.log_evaluation(
-                    strategy_name, asset, timeframe, 
-                    price=None, signal_type='EXIT' if has_position else 'ENTRY', 
-                    signal_triggered=False, status='ERROR', 
-                    fail_reason=str(strat_err)
-                )
-                continue
+            long_entry_signal, long_exit_signal = signals
+
+            # P3: Defer status update to batch flush
+            _status_updates.append(('active', None, None, config_id))
+
+            # Update last evaluated timestamp
+            self._last_eval_timestamps[config_id] = last_closed_time
                 
             # Fetch current live price (P2-FIX: pre-batched Redis mget cache first, then Postgres)
             current_price = live_prices_cache.get(asset.lower())
@@ -1362,7 +1483,7 @@ class SignalExecutor:
                             details={
                                 "qty": float(qty),
                                 "cost": float(actual_cost),
-                                "indicator_values": last_closed_result.to_dict() if 'last_closed_result' in locals() else {}
+                                "indicator_values": {}
                             }
                         )
                     except psycopg2.Error as db_err:
@@ -1381,7 +1502,7 @@ class SignalExecutor:
                         signal_triggered=False, status='NO_SIGNAL', 
                         fail_reason='No long entry signal generated',
                         details={
-                            "indicator_values": last_closed_result.to_dict() if 'last_closed_result' in locals() else {}
+                            "indicator_values": {}
                         }
                     )
             else:
@@ -1751,6 +1872,16 @@ class SignalExecutor:
                     conn.rollback()
                 except psycopg2.Error:
                     pass
+
+        # Release per-cycle temporary DataFrames and buffers explicitly
+        _resampling_cache.clear()
+        _df_1m_cache.clear()
+        _config_precomputed.clear()
+        _parallel_results.clear()
+        candles_by_ticker.clear()
+        if _ran_strategy_evals:
+            gc.collect()
+            trim_process_heap()
 
         # P6: Timing instrumentation
         t_cycle_end = time.monotonic()

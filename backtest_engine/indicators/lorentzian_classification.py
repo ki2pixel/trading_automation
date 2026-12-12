@@ -9,10 +9,11 @@ Architecture:
     Level 3: VectorBT IndicatorFactory wrapper
 """
 
-import numpy as np
-import vectorbt as vbt
-from numba import njit, prange
 import math
+from typing import Any
+import numpy as np
+from numba import njit, prange
+from ._vbt_lazy import resolve_indicator_factory
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -871,56 +872,64 @@ def apply_lorentzian_classification(
     return prediction, signal, sl, ss, el, es
 
 
-LorentzianClassification = vbt.IndicatorFactory(
-    class_name="LorentzianClassification",
-    short_name="ldc",
-    input_names=["high", "low", "close"],
-    param_names=[
-        "neighbors_count", "max_bars_back", "feature_count",
-        "f1_param_a", "f1_param_b", "f2_param_a", "f2_param_b",
-        "f3_param_a", "f3_param_b", "f4_param_a", "f4_param_b",
-        "f5_param_a", "f5_param_b",
-        "use_volatility_filter", "use_regime_filter", "regime_threshold",
-        "use_adx_filter", "adx_threshold",
-        "use_ema_filter", "ema_period", "use_sma_filter", "sma_period",
-        "use_kernel_filter", "kernel_h", "kernel_r", "kernel_x",
-        "kernel_lag", "use_kernel_smoothing", "use_dynamic_exits",
-    ],
-    output_names=[
-        "prediction", "signal",
-        "start_long", "start_short",
-        "end_long", "end_short",
-    ],
-).from_apply_func(
-    apply_lorentzian_classification,
-    neighbors_count=8,
-    max_bars_back=2000,
-    feature_count=5,
-    f1_param_a=14,   # RSI length
-    f1_param_b=1,    # RSI EMA smoothing
-    f2_param_a=10,   # WT channel length
-    f2_param_b=11,   # WT average length
-    f3_param_a=20,   # CCI length
-    f3_param_b=1,    # CCI EMA smoothing
-    f4_param_a=20,   # ADX length
-    f4_param_b=2,    # ADX (unused, kept for consistency)
-    f5_param_a=9,    # RSI2 length
-    f5_param_b=1,    # RSI2 EMA smoothing
-    use_volatility_filter=True,
-    use_regime_filter=True,
-    regime_threshold=-0.1,
-    use_adx_filter=False,
-    adx_threshold=20,
-    use_ema_filter=False,
-    ema_period=200,
-    use_sma_filter=False,
-    sma_period=200,
-    use_kernel_filter=True,
-    kernel_h=8,
-    kernel_r=8.0,
-    kernel_x=25,
-    kernel_lag=2,
-    use_kernel_smoothing=False,
-    use_dynamic_exits=False,
-    keep_pd=False,
-)
+def __getattr__(name: str) -> Any:
+    """Lazily build ``LorentzianClassification`` only when requested."""
+    return resolve_indicator_factory(
+        globals(),
+        name,
+        "LorentzianClassification",
+        dict(
+            class_name="LorentzianClassification",
+            short_name="ldc",
+            input_names=["high", "low", "close"],
+            param_names=[
+                "neighbors_count", "max_bars_back", "feature_count",
+                "f1_param_a", "f1_param_b", "f2_param_a", "f2_param_b",
+                "f3_param_a", "f3_param_b", "f4_param_a", "f4_param_b",
+                "f5_param_a", "f5_param_b",
+                "use_volatility_filter", "use_regime_filter", "regime_threshold",
+                "use_adx_filter", "adx_threshold",
+                "use_ema_filter", "ema_period", "use_sma_filter", "sma_period",
+                "use_kernel_filter", "kernel_h", "kernel_r", "kernel_x",
+                "kernel_lag", "use_kernel_smoothing", "use_dynamic_exits",
+            ],
+            output_names=[
+                "prediction", "signal",
+                "start_long", "start_short",
+                "end_long", "end_short",
+            ],
+        ),
+        apply_lorentzian_classification,
+        dict(
+            neighbors_count=8,
+            max_bars_back=2000,
+            feature_count=5,
+            f1_param_a=14,
+            f1_param_b=1,
+            f2_param_a=10,
+            f2_param_b=11,
+            f3_param_a=20,
+            f3_param_b=1,
+            f4_param_a=20,
+            f4_param_b=2,
+            f5_param_a=9,
+            f5_param_b=1,
+            use_volatility_filter=True,
+            use_regime_filter=True,
+            regime_threshold=-0.1,
+            use_adx_filter=False,
+            adx_threshold=20,
+            use_ema_filter=False,
+            ema_period=200,
+            use_sma_filter=False,
+            sma_period=200,
+            use_kernel_filter=True,
+            kernel_h=8,
+            kernel_r=8.0,
+            kernel_x=25,
+            kernel_lag=2,
+            use_kernel_smoothing=False,
+            use_dynamic_exits=False,
+            keep_pd=False,
+        ),
+    )

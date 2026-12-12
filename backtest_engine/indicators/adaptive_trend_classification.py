@@ -1,7 +1,8 @@
 import numpy as np
 from numba import njit
-import vectorbt as vbt
 import threading
+from typing import Any
+from ._vbt_lazy import resolve_indicator_factory
 
 _MA_CACHE = {}
 _MA_CACHE_LOCK = threading.Lock()
@@ -295,18 +296,28 @@ def apply_adaptive_trend(close, La, De, cutout, robustness, Long_threshold, Shor
 
     return avg_sig, direction
 
-AdaptiveTrend = vbt.IndicatorFactory(
-    class_name='AdaptiveTrend',
-    short_name='atc',
-    input_names=['close'],
-    param_names=['La', 'De', 'cutout', 'robustness', 'Long_threshold', 'Short_threshold',
-                 'ema_len', 'ema_w', 'hull_len', 'hma_w', 'wma_len', 'wma_w',
-                 'dema_len', 'dema_w', 'lsma_len', 'lsma_w', 'kama_len', 'kama_w'],
-    output_names=['average_signal', 'direction']
-).from_apply_func(
-    apply_adaptive_trend,
-    La=0.02, De=0.03, cutout=0, robustness="Medium", Long_threshold=0.1, Short_threshold=-0.1,
-    ema_len=28, ema_w=1.0, hull_len=28, hma_w=1.0, wma_len=28, wma_w=1.0,
-    dema_len=28, dema_w=1.0, lsma_len=28, lsma_w=1.0, kama_len=28, kama_w=1.0,
-    keep_pd=True
-)
+def __getattr__(name: str) -> Any:
+    """Lazily build ``AdaptiveTrend`` only when requested."""
+    return resolve_indicator_factory(
+        globals(),
+        name,
+        "AdaptiveTrend",
+        dict(
+            class_name='AdaptiveTrend',
+            short_name='atc',
+            input_names=['close'],
+            param_names=[
+                'La', 'De', 'cutout', 'robustness', 'Long_threshold', 'Short_threshold',
+                'ema_len', 'ema_w', 'hull_len', 'hma_w', 'wma_len', 'wma_w',
+                'dema_len', 'dema_w', 'lsma_len', 'lsma_w', 'kama_len', 'kama_w',
+            ],
+            output_names=['average_signal', 'direction'],
+        ),
+        apply_adaptive_trend,
+        dict(
+            La=0.02, De=0.03, cutout=0, robustness="Medium", Long_threshold=0.1, Short_threshold=-0.1,
+            ema_len=28, ema_w=1.0, hull_len=28, hma_w=1.0, wma_len=28, wma_w=1.0,
+            dema_len=28, dema_w=1.0, lsma_len=28, lsma_w=1.0, kama_len=28, kama_w=1.0,
+            keep_pd=True,
+        ),
+    )
