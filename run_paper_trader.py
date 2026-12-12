@@ -4,10 +4,8 @@ import asyncio
 import time
 import logging
 import secrets
-import uuid
-import traceback
 from typing import Any
-from fastapi import FastAPI, HTTPException as FastAPIHTTPException
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import uvicorn
@@ -17,9 +15,9 @@ import hashlib
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
-from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import RedirectResponse, JSONResponse
 from pydantic import BaseModel
+from backtest_engine.live.utils import build_safe_error_response, handle_http_or_internal_exception
 
 # Import API router and engine
 from backtest_engine.live.paper_trading.api import router as paper_trading_router
@@ -504,48 +502,29 @@ app.add_middleware(
 app.include_router(paper_trading_router)
 
 def safe_error_response(exc: Exception, request: Request) -> JSONResponse:
-    correlation_id = str(uuid.uuid4())
-    logger.exception(f"Unhandled exception occurred. Reference: {correlation_id} | Path: {request.url.path}")
+    """Return a masked 500 JSONResponse in production or detailed trace when DEBUG=true."""
+    return build_safe_error_response(exc, request, error_logger=logger)
 
-    is_debug = os.getenv("DEBUG", "false").lower() == "true"
-
-    if not is_debug:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"An internal error occurred. Reference: {correlation_id}"}
-        )
-    else:
-        return JSONResponse(
-            status_code=500,
-            content={
-                "error": str(exc),
-                "traceback": traceback.format_exc(),
-                "correlation_id": correlation_id
-            }
-        )
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    if isinstance(exc, (FastAPIHTTPException, StarletteHTTPException)):
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={"detail": exc.detail}
-        )
-    return safe_error_response(exc, request)
+    """Preserve HTTPException status/headers (404/405/429) and mask unexpected 500 errors."""
+    return handle_http_or_internal_exception(request, exc, error_logger=logger)
 
 
-@app.get("/health")
-@app.head("/health")
-@app.get("/health/")
-@app.head("/health/")
-def health_check():
+@app.api_route("/health", methods=["GET", "HEAD"])
+@app.api_route("/health/", methods=["GET", "HEAD"])
+async def health_check(response: Response):
+    """Static dependency-free non-blocking liveness probe."""
+    response.headers["Cache-Control"] = "no-store"
     return {"status": "healthy"}
 
-@app.get("/keep-alive")
-@app.head("/keep-alive")
-@app.get("/keep-alive/")
-@app.head("/keep-alive/")
-def keep_alive():
+
+@app.api_route("/keep-alive", methods=["GET", "HEAD"])
+@app.api_route("/keep-alive/", methods=["GET", "HEAD"])
+async def keep_alive(response: Response):
+    """Static dependency-free non-blocking keep-alive endpoint."""
+    response.headers["Cache-Control"] = "no-store"
     return {"status": "alive", "timestamp": time.time()}
 
 @app.get("/status")

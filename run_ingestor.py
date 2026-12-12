@@ -1,7 +1,10 @@
+import asyncio
+import logging
 import os
 import sys
 import time
-from fastapi import FastAPI
+from typing import Any
+from fastapi import FastAPI, Request
 import uvicorn
 
 try:
@@ -21,8 +24,13 @@ from backtest_engine.live.bybit.client import BybitClient
 from backtest_engine.live.bybit.ingestor import BybitPriceIngestor
 
 from backtest_engine.live.connection import get_db_connection, get_redis_client, run_postgres_keep_alive_task
+from backtest_engine.live.utils import build_safe_error_response, handle_http_or_internal_exception
 
 from contextlib import asynccontextmanager
+
+logger = logging.getLogger("ingestor")
+KEEPALIVE_REDIS_TIMEOUT_SECONDS = 2.0
+_NO_STORE_PATHS = frozenset({"/health", "/keep-alive"})
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -103,21 +111,64 @@ t212_ingestor = None
 bybit_ingestor = None
 background_tasks = []
 
-@app.get("/health")
-@app.head("/health")
-def health_check():
-    return {"status": "healthy"}
 
-@app.get("/keep-alive")
-@app.head("/keep-alive")
-def keep_alive():
-    # Keep-Alive for Redis/Valkey (Aiven idle shutdown mitigation)
+def safe_error_response(exc: Exception, request: Request) -> Any:
+    """Return a masked 500 JSONResponse in production or detailed trace when DEBUG=true."""
+    return build_safe_error_response(exc, request, error_logger=logger)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception) -> Any:
+    """Preserve HTTPException status/headers and mask unexpected internal errors."""
+    return handle_http_or_internal_exception(request, exc, error_logger=logger)
+
+
+@app.middleware("http")
+async def add_monitoring_cache_headers(request: Request, call_next):
+    """Ensure liveness and keep-alive responses are never cached by edge/intermediaries."""
+    response = await call_next(request)
+    path = request.url.path
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    if path in _NO_STORE_PATHS:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _record_redis_keepalive() -> None:
+    """Write keep-alive heartbeat key to Redis synchronously (intended for thread offload)."""
     redis_client = get_redis_client()
     if redis_client:
-        try:
-            redis_client.set("ping:keepalive", str(time.time()))
-        except Exception as e:
-            print(f"[KeepAlive] Failed to write keep-alive to Redis: {e}")
+        redis_client.set("ping:keepalive", str(time.time()))
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+@app.api_route("/health/", methods=["GET", "HEAD"])
+def health_check() -> dict[str, str]:
+    """Static dependency-free liveness probe."""
+    return {"status": "healthy"}
+
+
+@app.api_route("/keep-alive", methods=["GET", "HEAD"])
+@app.api_route("/keep-alive/", methods=["GET", "HEAD"])
+async def keep_alive() -> dict[str, Any]:
+    """Keep-alive probe with non-blocking bounded-timeout Redis heartbeat."""
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(_record_redis_keepalive),
+            timeout=KEEPALIVE_REDIS_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[KeepAlive] Timed out writing keep-alive to Redis after %.1fs.",
+            KEEPALIVE_REDIS_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[KeepAlive] Failed to write keep-alive to Redis (%s): %s",
+            type(exc).__name__,
+            exc,
+        )
     return {"status": "alive", "timestamp": time.time()}
 
 @app.get("/prices")
@@ -212,8 +263,17 @@ def main():
     if mode == "web":
         port = int(os.getenv("PORT", "8080"))
         host = os.getenv("HOST", "0.0.0.0")
-        print(f"[Runner] Starting ingestor in WEB mode on {host}:{port}...")
-        uvicorn.run("run_ingestor:app", host=host, port=port, log_level="info", reload=False)
+        forwarded_allow_ips = os.getenv("FORWARDED_ALLOW_IPS", "*")
+        logger.info("[Runner] Starting ingestor in WEB mode on %s:%s...", host, port)
+        uvicorn.run(
+            "run_ingestor:app",
+            host=host,
+            port=port,
+            log_level="info",
+            reload=False,
+            proxy_headers=True,
+            forwarded_allow_ips=forwarded_allow_ips,
+        )
     else:
         print(f"[Runner] Starting ingestor in WORKER mode (async)...")
         import asyncio

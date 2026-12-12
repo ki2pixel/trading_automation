@@ -114,3 +114,9 @@ Lors du déploiement sur Render, configurez le script d'installation (`Build Com
 pip install -r requirements-base.txt -r requirements-live.txt
 ```
 Cette isolation évite de charger les paquets de calcul scientifique (VectorBT, Optuna) inutilisés en production, accélérant le temps de démarrage et de déploiement de l'instance.
+
+---
+
+## 6. Monitoring UptimeRobot & Disponibilité Render
+
+Consultez le [Runbook d'Observabilité et Disponibilité : Render & UptimeRobot](./render_monitoring_runbook.md) pour la configuration des sondes Keyword (`GET /health`), les limites du quota 750 h/mois sur Render Free et la procédure d'investigation des erreurs `X-Render-Routing: hibernate-wake-error`.

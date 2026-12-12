@@ -4,6 +4,10 @@
 
 ## Tâches Terminées
 
+- [x] [2026-12-12 18:36:00] - **Diagnostic SRE 503 UptimeRobot & durcissement health/keep-alive (`fix/health-keepalive-hardening`)** :
+  - Cause racine confirmée : recyclages de conteneurs Render Free (`SIGTERM`, `11/12 17:19Z` et `12/12 01:16Z`) suivis d'échecs de réveil sur sondes `HEAD` (`X-Render-Routing: hibernate-wake-error`) ; reprise sur `GET /keep-alive`. 4 OOMKills `512Mi` distincts relevés sur `live_paper_trading` en séance actions (`08–11/12`).
+  - Correctifs : `build_safe_error_response` / `handle_http_or_internal_exception` dans `backtest_engine/live/utils.py`, `Cache-Control: no-store` et `@app.api_route(GET, HEAD)` sur `/health` et `/keep-alive`, Redis timeout 2 s non-bloquant + `proxy_headers=True` sur `run_ingestor.py`, routes `async def` sur `run_paper_trader.py`, runbook `docs/live_and_paper_trading/render_monitoring_runbook.md` et tests `tests/test_keep_alive.py` (`111 passed`).
+
 - [x] [2026-12-01 20:53:50] - **Correctifs Phase 4 R-7 / R-8 / R-9** :
   - **R-7 (16/16)** : `_signal_contract.attach_canonical_signals()` normalise les 4 colonnes booléennes sur `BacktestRunResult.bars` en modes lean et full. Corrigées : `cybernetic_hilbert`, `3commas_bot`, `adaptive_volatility_trend`, `hmm_regime_filter`, `lorentzian_classification`, `smart_trader_geometric`, `bjorgum_double_tap`, `hma_crossover`, `pmax_explorer`, `range_filter`, `noise_boundary_intraday`. Tests : `tests/test_strategy_bars_contract.py` (46 cas, 16 stratégies × 2 modes, dtype/index/NaN/non-mutation + cas d'erreur).
   - **Alias AVT** : traduction `use_rsi`→`use_rsi_filter`, `rsi_OB`→`rsi_overbought`, `rsi_OS`→`rsi_oversold`, `use_vol`→`use_volume_filter` (clé canonique prioritaire) ; `SEED_CONFIGS` dpwdeeur/akzanleur migrés (76/40/False et 80/34/True).

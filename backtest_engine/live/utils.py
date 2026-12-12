@@ -6,7 +6,7 @@ import logging
 from decimal import Decimal
 from datetime import datetime
 import datetime as dt
-from typing import Callable, Hashable
+from typing import Any, Callable, Hashable
 
 logger = logging.getLogger("papertrader")
 
@@ -254,4 +254,57 @@ class PeriodicGate:
         """Clear recorded timestamp for key so the next event fires immediately."""
         with self._lock:
             self._last_run_by_key.pop(key, None)
+
+
+def build_safe_error_response(
+    exc: Exception,
+    request: Any,
+    error_logger: logging.Logger = logger,
+) -> Any:
+    """Return a masked 500 JSONResponse in production or detailed trace when DEBUG=true."""
+    import traceback
+    import uuid
+    from fastapi.responses import JSONResponse
+
+    correlation_id = str(uuid.uuid4())
+    path = getattr(getattr(request, "url", None), "path", "unknown")
+    error_logger.exception(
+        "Unhandled exception occurred. Reference: %s | Path: %s",
+        correlation_id,
+        path,
+    )
+
+    is_debug = os.getenv("DEBUG", "false").lower() == "true"
+    if not is_debug:
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"An internal error occurred. Reference: {correlation_id}"},
+        )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": str(exc),
+            "traceback": traceback.format_exc(),
+            "correlation_id": correlation_id,
+        },
+    )
+
+
+def handle_http_or_internal_exception(
+    request: Any,
+    exc: Exception,
+    error_logger: logging.Logger = logger,
+) -> Any:
+    """Preserve HTTPException status/headers (404/405/429) and mask unexpected 500 errors."""
+    from fastapi import HTTPException as FastAPIHTTPException
+    from fastapi.responses import JSONResponse
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    if isinstance(exc, (FastAPIHTTPException, StarletteHTTPException)):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=getattr(exc, "headers", None),
+        )
+    return build_safe_error_response(exc, request, error_logger=error_logger)
 
