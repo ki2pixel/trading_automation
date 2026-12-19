@@ -5,3 +5,4 @@ pyarrow>=24.0,<25
 fastparquet>=2026.3,<2027.0
 requests>=2.31,<3
 python-dotenv>=1.0,<2
+psutil>=7.0,<8

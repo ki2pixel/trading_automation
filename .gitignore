@@ -93,3 +93,6 @@ scratch/
 
 # Ruff linter
 .ruff_cache/
+
+# Debug files
+debug/

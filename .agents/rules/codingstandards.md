@@ -64,6 +64,7 @@
   - `requirements-base.txt` : Socle commun (Pandas, Numpy, loguru).
   - `requirements-backtest.txt` : Simulation & Optimisation (Optuna, VectorBT, Numba).
   - `requirements-live.txt` : FastAPI, asyncpg, psycopg2, Redis.
+- **Environnement virtuel local (`.venv/`)**: Exécuter Python, `pytest` et les CLI via `.venv/bin/python` (CPython 3.11.14 via `uv`, aligné sur `Dockerfile` ; activé automatiquement par `start_backtest_engine.sh`). Éviter `/usr/bin/python3` et `/usr/bin/python3.11` (résidu 22.04). Pour les tests locaux, isoler via `DATABASE_URL="" REDIS_URL="" REDIS_URL_2="" SQLITE_ENCRYPTION_KEY=""` et `--ignore=tests/test_db_setup.py`.
 - **Patron BaseStrategyRunner**: Toute stratégie doit dériver de la classe abstraite `BaseStrategyRunner` (`strategy_base.py`) gérant la normalisation, la reconstruction de l'état, les surcharges et la boucle principale.
 - **Cycle de vie des exécuteurs**: Ingestion -> Calcul Signaux -> Validation Pre-Trade -> Routage d'ordres -> Persistance/Réconciliation.
 

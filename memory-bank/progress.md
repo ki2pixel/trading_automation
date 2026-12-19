@@ -4,6 +4,12 @@
 
 ## Tâches Terminées
 
+- [x] [2026-12-19 21:31:09] - **Validation locale post-upgrade Ubuntu 22.04 → 24.04.5 LTS (`noble`), `.venv` Python 3.11.14 & correctifs `sqlcipher3`** :
+  - Installation `sqlcipher` / `libsqlcipher-dev` (`4.5.6-1build2`), création de `.venv/` (`uv`, CPython `3.11.14`, 107 paquets) et installation de Playwright Chromium (`161.0.8219.4`).
+  - Mise à jour de `requirements-base.txt` (`psutil>=7.0,<8`), `requirements-backtest.txt` (`pytest-asyncio>=1.0,<2`, `pytest-cov>=7.0,<8`, `httpx>=0.28,<1`), `AGENTS.md` et `.agents/rules/codingstandards.md` (règle `.venv/` + isolement des tests).
+  - Correctifs ciblés : `backtest_engine/job_store.py` (`sqlcipher_db.Row` + `PRAGMA table_info(optimizer_jobs)`), `tests/test_job_store_security.py` (`patch.dict("sys.modules", ...)`), `tests/test_phase2_security.py` (`mock_request` sur `resume_endpoint`), et recréation chiffrée SQLCipher de `reports/local_optimizer/jobs.sqlite3` (ancien fichier vide non chiffré supprimé).
+  - Validation : `855 passed, 1 skipped, 63 warnings` (`63.44s`), backtest CLI `run` GMAB OK, `./start_backtest_engine.sh` `start`/`status`/`stop` OK (`GET /`, `/docs`, `/api/jobs` → `200`, port `8765` libre, DB vérifiée chiffrée).
+
 - [x] [2026-12-12 19:31:12] - **Lot P2 optimisation mémoire `live_paper_trading` (`perf/paper-trader-memory-p0`, en attente de validation avant commit/push)** :
   - Fenêtrage SQL par actif (`_build_candle_fetch_query` via `unnest` multi-fenêtres ou `ANY` uniforme), construction directe NumPy `float64` UTC (`_candles_to_1m_dataframe`), normalisation `'h'` sans `FutureWarning` (`_normalize_resample_rule`), suppression de `iloc[-2]` mort, `trim_process_heap()` (`malloc_trim(0)` dans `backtest_engine/live/utils.py`) et `ENV MALLOC_MMAP_THRESHOLD_=131072` (`Dockerfile`).
 - [x] [2026-12-12 19:20:55] - **Lot P1 optimisation mémoire `live_paper_trading` (`perf/paper-trader-memory-p0`, en attente de validation avant commit/push)** :

@@ -368,10 +368,12 @@ class SQLiteOptimizerJobStore:
                 )
                 """
             )
-            try:
+            existing_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(optimizer_jobs)").fetchall()
+            }
+            if "signature" not in existing_columns:
                 conn.execute("ALTER TABLE optimizer_jobs ADD COLUMN signature TEXT")
-            except sqlite3.OperationalError:
-                pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_optimizer_jobs_status_created ON optimizer_jobs(status, created_at)")
 
     def _connect(self) -> sqlite3.Connection:
@@ -393,10 +395,10 @@ class SQLiteOptimizerJobStore:
         if use_sqlcipher:
             from sqlcipher3 import dbapi2 as sqlcipher_db
             conn = sqlcipher_db.connect(self._storage_path, timeout=30.0, isolation_level=None)
+            conn.row_factory = sqlcipher_db.Row
         else:
             conn = sqlite3.connect(self._storage_path, timeout=30.0, isolation_level=None)
-
-        conn.row_factory = sqlite3.Row
+            conn.row_factory = sqlite3.Row
 
         if use_sqlcipher and encryption_key:
             conn.execute(f"PRAGMA key = '{encryption_key}'")

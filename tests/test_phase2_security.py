@@ -236,15 +236,19 @@ async def test_resume_failure_keeps_local_trading_suspended(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_resume_endpoint_returns_503_when_distributed_resume_fails():
+    # Given: The distributed Kill Switch resume backend raises KillSwitchStateError
     from backtest_engine.live.paper_trading.api import resume_trading as resume_endpoint
+    mock_request = MagicMock()
 
+    # When: Calling the /control/resume endpoint handler with a Request object
     with patch(
         "backtest_engine.live.kill_switch.resume_trading",
         new=AsyncMock(side_effect=KillSwitchStateError("offline")),
     ):
         with pytest.raises(HTTPException) as exc_info:
-            await resume_endpoint()
+            await resume_endpoint(mock_request)
 
+    # Then: HTTP 503 is returned with the expected detail message
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail == "Unable to synchronize the Kill Switch state. Trading remains suspended."
 

@@ -89,7 +89,7 @@ def test_sqlite_encryption_and_sqlcipher_handling(tmp_path):
     with patch.dict(os.environ, {"SQLITE_ENCRYPTION_KEY": "some-key", "ENVIRONMENT": "production", "JOB_STORE_HMAC_SECRET": "some-hmac-secret"}):
         # We mock that importing sqlcipher3 fails by patching sys.modules or raising ImportError on import
         # Let's mock a failure to import sqlcipher3 inside the _connect method
-        with patch("sys.modules", {"sqlcipher3": None, "sqlcipher3.dbapi2": None}):
+        with patch.dict("sys.modules", {"sqlcipher3": None, "sqlcipher3.dbapi2": None}):
             with pytest.raises(ImportError) as exc_info:
                 # Force _connect to run
                 store = SQLiteOptimizerJobStore(storage_path=db_path, ttl_seconds=None)
