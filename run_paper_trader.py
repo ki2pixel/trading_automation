@@ -66,8 +66,21 @@ def setup_siem_logging():
     return audit_logger
 
 
-# Initialize SIEM audit logger
+def setup_papertrader_console_logging() -> logging.Logger:
+    """Attach a single structured JSON stdout handler to the papertrader logger."""
+    pt_logger = logging.getLogger("papertrader")
+    pt_logger.setLevel(logging.INFO)
+    has_console_handler = any(type(h) is logging.StreamHandler for h in pt_logger.handlers)
+    if not has_console_handler:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(JSONFormatter())
+        pt_logger.addHandler(handler)
+    return pt_logger
+
+
+# Initialize SIEM audit logger and structured stdout logger for papertrader
 setup_siem_logging()
+setup_papertrader_console_logging()
 import json
 
 

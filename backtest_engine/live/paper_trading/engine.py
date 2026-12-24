@@ -5,11 +5,14 @@ from datetime import datetime
 import logging
 import threading
 from decimal import Decimal
+import requests
 from backtest_engine.live.utils import PeriodicGate, get_eurusd_rate, is_market_open
 
 logger = logging.getLogger("papertrader")
 
 EVAL_PURGE_INTERVAL_SECONDS = 3600.0
+CLIENT_RETRY_INTERVAL_SECONDS = 60.0
+WARMUP_LOCK_TIMEOUT_SECONDS = 40.0
 
 #: Rétention (heures) du journal d'évaluations `paper_evaluations` (Anti-Bloat).
 EVAL_RETENTION_HOURS_ENV = "PAPER_EVAL_RETENTION_HOURS"
@@ -55,7 +58,12 @@ class PaperTradingEngine:
         self._running = False
         self._cycle_lock = threading.Lock()
         self._skipped_cycles = 0  # O1-FIX
-        self._clients_warmed_up = False  # O3-FIX
+        self._clients_warmed_up = False  # True only when both brokers are initialized
+        self._t212_warmed_up = False
+        self._bybit_warmed_up = False
+        self._warmup_lock = threading.Lock()
+        self._t212_retry_gate = PeriodicGate(CLIENT_RETRY_INTERVAL_SECONDS)
+        self._bybit_retry_gate = PeriodicGate(CLIENT_RETRY_INTERVAL_SECONDS)
         self._eval_purge_gate = PeriodicGate(EVAL_PURGE_INTERVAL_SECONDS)
 
         # O3-FIX: Defer broker client init to _warmup_clients()
@@ -74,64 +82,99 @@ class PaperTradingEngine:
             is_market_open_func=lambda asset: self.is_market_open(asset)
         )
 
-    def _warmup_clients(self) -> None:
-        """O3-FIX: Lazy initialization of broker clients on first cycle.
-        PT-26: Only mark as warmed up if at least one client succeeded.
-        On full failure, clients are retried periodically (every N cycles)."""
-        if self._clients_warmed_up:
-            return
-
-        t212_ok = False
-        bybit_ok = False
-
+    def _init_t212_client(self) -> None:
+        """Initialize Trading 212 client atomically; never overwrite an active client."""
         from backtest_engine.live.trading212.config import Trading212Config
         from backtest_engine.live.trading212.client import Trading212Client
         try:
             config = Trading212Config()
             config.validate()
-            self.t212_client = Trading212Client(config)
-            self.t212_client.get_pending_orders()
-            self.executor.t212_client = self.t212_client
-            logger.info("[PaperTrader] Trading 212 API client successfully initialized and pending orders recovered.")
+            candidate_client = Trading212Client(config)
+            candidate_client.get_pending_orders()
+            self.t212_client = candidate_client
+            self.executor.t212_client = candidate_client
             self.t212_init_error = None
-            t212_ok = True
+            self._t212_warmed_up = True
+            self._t212_retry_gate.reset()
+            logger.info("[PaperTrader] Trading 212 API client successfully initialized and pending orders recovered.")
         except ValueError as e:
-            logger.info("[PaperTrader] Trading 212 credentials not configured or invalid, running in local-only mode: %s", e)
-            self.t212_client = None
             self.t212_init_error = str(e)
+            self._t212_retry_gate.record()
+            logger.warning("[PaperTrader] Trading 212 credentials not configured or invalid: %s", e)
+        except requests.exceptions.RequestException as e:
+            self.t212_init_error = str(e)
+            self._t212_retry_gate.record()
+            logger.warning("[PaperTrader] Transient Trading 212 error during warmup (will retry): %s", e)
         except Exception as e:
-            logger.exception("[PaperTrader] Unexpected error initializing Trading 212 Client")
-            self.t212_client = None
             self.t212_init_error = str(e)
+            self._t212_retry_gate.record()
+            logger.exception("[PaperTrader] Unexpected error initializing Trading 212 Client")
 
+    def _init_bybit_client(self) -> None:
+        """Initialize Bybit client atomically; never overwrite an active client."""
         from backtest_engine.live.bybit.config import BybitConfig
         from backtest_engine.live.bybit.client import BybitClient
         try:
             bybit_config = BybitConfig()
             bybit_config.validate()
-            self.bybit_client = BybitClient(bybit_config)
-            self.executor.bybit_client = self.bybit_client
-            logger.info("[PaperTrader] Bybit API client successfully initialized.")
+            candidate_client = BybitClient(bybit_config)
+            self.bybit_client = candidate_client
+            self.executor.bybit_client = candidate_client
             self.bybit_init_error = None
-            bybit_ok = True
+            self._bybit_warmed_up = True
+            self._bybit_retry_gate.reset()
+            logger.info("[PaperTrader] Bybit API client successfully initialized.")
         except ValueError as e:
-            logger.info("[PaperTrader] Bybit credentials not configured or invalid: %s", e)
-            self.bybit_client = None
             self.bybit_init_error = str(e)
+            self._bybit_retry_gate.record()
+            logger.warning("[PaperTrader] Bybit credentials not configured or invalid: %s", e)
+        except requests.exceptions.RequestException as e:
+            self.bybit_init_error = str(e)
+            self._bybit_retry_gate.record()
+            logger.warning("[PaperTrader] Transient Bybit error during warmup (will retry): %s", e)
         except Exception as e:
-            logger.exception("[PaperTrader] Unexpected error initializing Bybit Client")
-            self.bybit_client = None
             self.bybit_init_error = str(e)
+            self._bybit_retry_gate.record()
+            logger.exception("[PaperTrader] Unexpected error initializing Bybit Client")
 
-        # PT-26: Only mark warmed up if at least one client initialized.
-        # If both failed, _warmup_clients() will retry on every cycle.
-        self._clients_warmed_up = t212_ok or bybit_ok
-        if not self._clients_warmed_up:
+    def _warmup_clients(self) -> None:
+        """Thread-safe, per-broker lazy initialization with throttled retries."""
+        if self._clients_warmed_up:
+            return
+
+        if not self._warmup_lock.acquire(timeout=WARMUP_LOCK_TIMEOUT_SECONDS):
             logger.warning(
-                "[PaperTrader] Both broker clients failed to initialize. "
-                "Retrying on next cycle (errors: T212=%s, Bybit=%s).",
-                self.t212_init_error, self.bybit_init_error,
+                "[PaperTrader] Timed out waiting for broker client warmup lock after %.1fs; skipping this cycle.",
+                WARMUP_LOCK_TIMEOUT_SECONDS,
             )
+            return
+
+        try:
+            if self._clients_warmed_up:
+                return
+
+            attempted = False
+            if not self._t212_warmed_up and self._t212_retry_gate.is_due():
+                attempted = True
+                self._init_t212_client()
+
+            if not self._bybit_warmed_up and self._bybit_retry_gate.is_due():
+                attempted = True
+                self._init_bybit_client()
+
+            self._clients_warmed_up = self._t212_warmed_up and self._bybit_warmed_up
+            if attempted and not self._clients_warmed_up:
+                logger.warning(
+                    "[PaperTrader] Broker client warmup incomplete (t212_ready=%s, bybit_ready=%s). "
+                    "Pending brokers will retry after %.0fs (errors: T212=%s, Bybit=%s).",
+                    self._t212_warmed_up,
+                    self._bybit_warmed_up,
+                    CLIENT_RETRY_INTERVAL_SECONDS,
+                    self.t212_init_error,
+                    self.bybit_init_error,
+                )
+        finally:
+            self._warmup_lock.release()
 
     def _load_market_hours(self):
         try:

@@ -50,10 +50,26 @@ class PreTradeController:
         if reference_price is None or reference_price <= Decimal("0"):
             raise PreTradeControlError("Fresh independent reference price is required")
 
-        # 1. Volumetric Check (NAV percentage)
+        # 1. Volumetric Check (NAV percentage) — exempt strictly position-reducing orders (no flip)
         order_value = abs(quantity * price)
         trade_pct = order_value / current_nav
-        if trade_pct > self.max_trade_pct_nav:
+        is_position_reducing = (
+            quantity != Decimal("0")
+            and current_position_qty != Decimal("0")
+            and (current_position_qty * quantity) < Decimal("0")
+            and abs(quantity) <= abs(current_position_qty)
+        )
+        if is_position_reducing:
+            logger.info(
+                "[PTC] Volumetric limit exempted for position-reducing order on %s "
+                "(qty=%s, current_qty=%s, value=%.2f, %.1f%% of NAV).",
+                ticker,
+                quantity,
+                current_position_qty,
+                order_value,
+                trade_pct * 100,
+            )
+        elif trade_pct > self.max_trade_pct_nav:
             msg = (
                 f"[PTC] Volumetric Limit Violated: Order value {order_value:.2f} "
                 f"is {trade_pct*100:.1f}% of NAV ({current_nav:.2f}), "
