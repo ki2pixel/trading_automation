@@ -125,20 +125,25 @@ window.fetch = async function(url, options = {}) {
     return response;
 };
 
+async function fetchJsonOk(url) {
+    const res = await fetch(url);
+    if (!res.ok) {
+        throw new Error(`HTTP ${res.status} for ${url}`);
+    }
+    return await res.json();
+}
+
 // API Fetching Functions
 export async function getPortfolio() {
-    const res = await fetch('/api/portfolio');
-    return await res.json();
+    return await fetchJsonOk('/api/portfolio');
 }
 
 export async function getPositions() {
-    const res = await fetch('/api/positions');
-    return await res.json();
+    return await fetchJsonOk('/api/positions');
 }
 
 export async function getConfigs() {
-    const res = await fetch('/api/configs');
-    return await res.json();
+    return await fetchJsonOk('/api/configs');
 }
 
 export async function updateConfig(id, payload) {
@@ -174,8 +179,7 @@ export async function getTransactions(limit = 50, offset = 0, cursorTimestamp = 
     if (asset) {
         url += `&asset=${encodeURIComponent(asset.toLowerCase())}`;
     }
-    const res = await fetch(url);
-    return await res.json();
+    return await fetchJsonOk(url);
 }
 
 export async function getEvaluations(limit = 100, offset = 0, cursorTimestamp = null, cursorId = null) {
@@ -186,18 +190,15 @@ export async function getEvaluations(limit = 100, offset = 0, cursorTimestamp = 
     if (cursorId !== null && cursorId !== undefined) {
         url += `&cursor_id=${encodeURIComponent(cursorId)}`;
     }
-    const res = await fetch(url);
-    return await res.json();
+    return await fetchJsonOk(url);
 }
 
 export async function getHeartbeat() {
-    const res = await fetch('/api/status/heartbeat');
-    return await res.json();
+    return await fetchJsonOk('/api/status/heartbeat');
 }
 
 export async function getKillSwitchStatus() {
-    const res = await fetch('/api/status/kill-switch');
-    return await res.json();
+    return await fetchJsonOk('/api/status/kill-switch');
 }
 
 export async function executePanic() {

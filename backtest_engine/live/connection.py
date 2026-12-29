@@ -95,15 +95,24 @@ async def init_async_pool(dsn: str, min_size: int = 2, max_size: int = 10) -> An
 
     min_sz = int(os.getenv("ASYNC_DB_POOL_MIN", str(min_size)))
     max_sz = int(os.getenv("ASYNC_DB_POOL_MAX", str(max_size)))
+    connect_timeout = float(os.getenv("ASYNC_DB_CONNECT_TIMEOUT", str(NETWORK_TIMEOUT_DEFAULT)))
+    command_timeout = float(os.getenv("ASYNC_DB_COMMAND_TIMEOUT", "15"))
+    inactive_lifetime = float(os.getenv("ASYNC_DB_MAX_INACTIVE_LIFETIME", "300"))
 
     _async_pool = await asyncpg.create_pool(
         dsn,
         min_size=min_sz,
         max_size=max_sz,
         ssl=ssl_ctx,
-        command_timeout=30,
+        timeout=connect_timeout,
+        command_timeout=command_timeout,
+        max_inactive_connection_lifetime=inactive_lifetime,
     )
-    print(f"[ConnectionManager] asyncpg Pool initialized (min={min_sz}, max={max_sz}, ssl={ssl_ctx is not False})")
+    print(
+        f"[ConnectionManager] asyncpg Pool initialized "
+        f"(min={min_sz}, max={max_sz}, ssl={ssl_ctx is not False}, "
+        f"timeout={connect_timeout}s, command_timeout={command_timeout}s)"
+    )
     return _async_pool
 
 
@@ -137,9 +146,29 @@ def get_db_pool() -> Optional[pool.ThreadedConnectionPool]:
                     try:
                         min_conn = int(os.getenv("DB_POOL_MIN", "2"))
                         max_conn = int(os.getenv("DB_POOL_MAX", "5"))
-                        _db_pool = pool.ThreadedConnectionPool(min_conn, max_conn, db_url)
+                        connect_timeout = int(os.getenv("DB_CONNECT_TIMEOUT", str(int(NETWORK_TIMEOUT_DEFAULT))))
+                        statement_timeout_ms = int(os.getenv("DB_STATEMENT_TIMEOUT_MS", "30000"))
+                        keepalives_idle = int(os.getenv("DB_KEEPALIVES_IDLE", "30"))
+                        keepalives_interval = int(os.getenv("DB_KEEPALIVES_INTERVAL", "10"))
+                        keepalives_count = int(os.getenv("DB_KEEPALIVES_COUNT", "3"))
+                        _db_pool = pool.ThreadedConnectionPool(
+                            min_conn,
+                            max_conn,
+                            db_url,
+                            connect_timeout=connect_timeout,
+                            keepalives=1,
+                            keepalives_idle=keepalives_idle,
+                            keepalives_interval=keepalives_interval,
+                            keepalives_count=keepalives_count,
+                            options=f"-c statement_timeout={statement_timeout_ms}",
+                        )
                         _db_pool_semaphore = threading.Semaphore(max_conn)
-                        print(f"[ConnectionManager] PostgreSQL ThreadedConnectionPool initialized (min={min_conn}, max={max_conn})")
+                        print(
+                            f"[ConnectionManager] PostgreSQL ThreadedConnectionPool initialized "
+                            f"(min={min_conn}, max={max_conn}, connect_timeout={connect_timeout}s, "
+                            f"statement_timeout={statement_timeout_ms}ms, "
+                            f"keepalives={keepalives_idle}/{keepalives_interval}x{keepalives_count})"
+                        )
                     except Exception as e:
                         print(f"[ConnectionManager] Failed to initialize PostgreSQL pool: {e}")
     return _db_pool

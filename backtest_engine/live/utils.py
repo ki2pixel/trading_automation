@@ -292,12 +292,30 @@ def build_safe_error_response(
     )
 
 
+def is_transient_db_error(exc: Exception) -> bool:
+    """Return True for transient database connectivity or timeout failures."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    exc_module = type(exc).__module__ or ""
+    exc_name = type(exc).__name__
+    return (
+        (exc_module == "asyncpg" or exc_module.startswith("asyncpg."))
+        and exc_name in (
+            "PostgresConnectionError",
+            "CannotConnectNowError",
+            "TooManyConnectionsError",
+            "ConnectionDoesNotExistError",
+            "InterfaceError",
+        )
+    )
+
+
 def handle_http_or_internal_exception(
     request: Any,
     exc: Exception,
     error_logger: logging.Logger = logger,
 ) -> Any:
-    """Preserve HTTPException status/headers (404/405/429) and mask unexpected 500 errors."""
+    """Preserve HTTPException status/headers, map transient DB errors to 503, and mask 500s."""
     from fastapi import HTTPException as FastAPIHTTPException
     from fastapi.responses import JSONResponse
     from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -307,6 +325,18 @@ def handle_http_or_internal_exception(
             status_code=exc.status_code,
             content={"detail": exc.detail},
             headers=getattr(exc, "headers", None),
+        )
+    if is_transient_db_error(exc):
+        path = getattr(getattr(request, "url", None), "path", "unknown")
+        error_logger.warning(
+            "Transient database outage (%s) | Path: %s",
+            type(exc).__name__,
+            path,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Database temporarily unavailable. Please retry."},
+            headers={"Retry-After": "5", "Cache-Control": "no-store"},
         )
     return build_safe_error_response(exc, request, error_logger=error_logger)
 

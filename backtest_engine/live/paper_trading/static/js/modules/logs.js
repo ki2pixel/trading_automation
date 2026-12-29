@@ -48,6 +48,9 @@ export const fetchTransactions = async () => {
         const cursorTs = cursor ? cursor.timestamp : null;
         const cursorId = cursor ? cursor.id : null;
         const data = await getTransactions(txLimit, 0, cursorTs, cursorId);
+        if (!Array.isArray(data)) {
+            throw new Error('Invalid transactions payload');
+        }
         const tbody = document.getElementById('transactions-body');
         if (!tbody) return;
         tbody.innerHTML = '';
@@ -131,6 +134,9 @@ export const fetchEvaluations = async () => {
         const cursorTs = cursor ? cursor.timestamp : null;
         const cursorId = cursor ? cursor.id : null;
         const data = await getEvaluations(evalLimit, 0, cursorTs, cursorId);
+        if (!Array.isArray(data)) {
+            throw new Error('Invalid evaluations payload');
+        }
         const tbody = document.getElementById('evaluations-body');
         if (!tbody) return;
         tbody.innerHTML = '';
@@ -150,19 +156,28 @@ export const fetchEvaluations = async () => {
                 const date = new Date(evalItem.timestamp).toLocaleString('en-US');
                 
                 let statusClass = 'status-no-signal';
-                let statusLabel = 'No Signal';
+                let statusLabel = evalItem.status || 'Unknown';
                 if (evalItem.status === 'EXECUTED') {
                     statusClass = 'status-executed';
                     statusLabel = 'Executed';
                 } else if (evalItem.status === 'REJECTED') {
                     statusClass = 'status-rejected';
                     statusLabel = 'Rejected';
+                } else if (evalItem.status === 'BLOCKED_MHP') {
+                    statusClass = 'status-rejected';
+                    statusLabel = 'Blocked (MHP)';
                 } else if (evalItem.status === 'NO_SIGNAL') {
                     statusClass = 'status-no-signal';
                     statusLabel = 'No Signal';
+                } else if (evalItem.status === 'MARKET_CLOSED') {
+                    statusClass = 'status-no-signal';
+                    statusLabel = 'Market Closed';
                 } else if (evalItem.status === 'WAITING_DATA') {
                     statusClass = 'status-waiting';
                     statusLabel = 'Waiting Data';
+                } else if (evalItem.status === 'FAILED') {
+                    statusClass = 'status-error';
+                    statusLabel = 'Failed';
                 } else if (evalItem.status === 'ERROR') {
                     statusClass = 'status-error';
                     statusLabel = 'Error';
