@@ -4,7 +4,8 @@ import {
     fetchHeartbeat, 
     fetchKillSwitchStatus,
     initPanicButton,
-    initResumeButton
+    initResumeButton,
+    initPerformanceDatePicker
 } from './js/modules/dashboard.js';
 
 import { 
@@ -75,6 +76,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initConfigsModule();
     initLogsSSE();
     initResumeButton();
+    initPerformanceDatePicker();
     
     initPanicButton(async () => {
         // Callback on panic success

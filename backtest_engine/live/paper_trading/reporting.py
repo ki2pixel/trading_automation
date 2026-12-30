@@ -26,9 +26,11 @@ ACTION_SELL = "SELL"
 T212_FEE_RATE = Decimal("0.0000")
 
 # Référence de performance du paper trading actuel : remise à zéro Phase 2
-# (8 buckets actifs × 300 €). Ces valeurs sont volontairement figées pour que
-# l'activation/désactivation ultérieure de configurations ne réécrive pas le passé.
-PERFORMANCE_REFERENCE_SINCE = datetime.fromisoformat("2026-07-26T00:00:00+02:00")
+# (8 buckets actifs × 300 €). La date par défaut est aussi la borne minimale
+# (dépôt T212 du 25/07/2026) ; l'utilisateur peut choisir une date postérieure
+# depuis le dashboard sans réécrire l'historique.
+PERFORMANCE_MIN_SINCE = datetime.fromisoformat("2026-07-26T00:00:00+02:00")
+PERFORMANCE_REFERENCE_SINCE = PERFORMANCE_MIN_SINCE
 PERFORMANCE_REFERENCE_CAPITAL = Decimal("2400")
 
 _PCT_QUANT = Decimal("0.0001")
@@ -326,13 +328,20 @@ def compute_portfolio_performance(
     reference_since: datetime = PERFORMANCE_REFERENCE_SINCE,
     fee_rate: Decimal = T212_FEE_RATE,
 ) -> PortfolioPerformance:
-    """Calcule réalisé, latent, total et performance depuis la référence.
+    """Calcule réalisé, latent, total et performance depuis la date choisie.
+
+    Le FIFO est exécuté sur tout l'historique fourni afin de conserver le coût
+    de revient des lots ouverts avant ``reference_since``. Le réalisé retenu est
+    celui des trades **clôturés** à partir de ``reference_since`` ; le latent est
+    la somme actuelle des ``paper_positions.pnl`` (pas de mark-to-market
+    historique à une date passée sans snapshot de NAV).
 
     Args:
-        transactions: transactions brutes ``paper_transactions`` (tout l'historique).
+        transactions: transactions brutes ``paper_transactions`` (historique
+            complet depuis la remise à zéro, pas seulement depuis la date choisie).
         open_pnl: somme des ``paper_positions.pnl``.
         reference_capital: capital de référence strictement positif.
-        reference_since: borne inclusive de début de période de performance.
+        reference_since: borne inclusive de clôture des trades retenus.
         fee_rate: taux de commission appliqué aux deux jambes.
 
     Raises:
@@ -348,9 +357,16 @@ def compute_portfolio_performance(
     if not isinstance(open_pnl, Decimal):
         open_pnl = Decimal(str(open_pnl))
 
-    filtered = [tx for tx in transactions if tx.timestamp >= reference_since]
-    pairing = pair_trades_fifo(filtered, fee_rate=fee_rate)
-    kpis = compute_kpis(pairing.trades, fee_rate=fee_rate)
+    pairing = pair_trades_fifo(transactions, fee_rate=fee_rate)
+    selected_trades = [
+        trade for trade in pairing.trades
+        if trade.exit_timestamp >= reference_since
+    ]
+    selected_orphans = [
+        orphan for orphan in pairing.orphans
+        if orphan.timestamp >= reference_since
+    ]
+    kpis = compute_kpis(selected_trades, fee_rate=fee_rate)
 
     realized = kpis.net_pnl
     open_pnl_q = _q(open_pnl)
@@ -367,7 +383,7 @@ def compute_portfolio_performance(
         total_pnl=total,
         performance_pct=performance_pct,
         closed_trades_count=kpis.trades_count,
-        orphan_sells_count=len(pairing.orphans),
+        orphan_sells_count=len(selected_orphans),
     )
 
 

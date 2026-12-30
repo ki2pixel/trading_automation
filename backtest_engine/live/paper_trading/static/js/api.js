@@ -138,8 +138,12 @@ export async function getPortfolio() {
     return await fetchJsonOk('/api/portfolio');
 }
 
-export async function getPortfolioPerformance() {
-    return await fetchJsonOk('/api/portfolio/performance');
+export async function getPortfolioPerformance(since = null) {
+    let url = '/api/portfolio/performance';
+    if (since) {
+        url += `?since=${encodeURIComponent(since)}`;
+    }
+    return await fetchJsonOk(url);
 }
 
 export async function getPositions() {

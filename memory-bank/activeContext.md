@@ -3,6 +3,7 @@
 *Note: Les entrées antérieures sont archivées dans [activeContext_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/activeContext_archive_202608.md)*
 
 ## Focus Actuel
+- [2026-12-30 23:30:00] - **Date de performance ajustable côté dashboard** : l'endpoint `/api/portfolio/performance` accepte `?since=YYYY-MM-DD` (min 2026-07-26, max aujourd'hui, fuseau Europe/Paris) ; le FIFO est exécuté sur l'historique complet pour conserver le coût de revient des lots antérieurs, puis les trades clôturés depuis `since` sont retenus. Le latent reste le `SUM(paper_positions.pnl)` courant. Champ date ajouté dans la carte T212 Performance et persisté dans `localStorage`. Tests : `tests/test_portfolio_performance.py`, `877 passed, 1 skipped`.
 - [2026-12-30 23:00:00] - **Performance stratégie paper exposée dans le dashboard** : `GET /api/portfolio/performance` calcule réalisé FIFO (`reporting.compute_portfolio_performance`, Decimal) + latent (`SUM(paper_positions.pnl)`), performance sur base figée 2 400 € depuis `2026-07-26T00:00:00+02:00` ; 3 cartes ajoutées (Realized PnL, Total PnL, Performance) ; rafraîchissement aussi sur changement de transactions. Tests : `tests/test_portfolio_performance.py`.
 
 - [2026-12-30 15:05:00] - **Purge DB prod exécutée et vérifiée post-déploiement (commit `3445bf4`)** :

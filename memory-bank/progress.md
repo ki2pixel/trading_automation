@@ -3,6 +3,7 @@
 *Note: Les entrées antérieures sont archivées dans [progress_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/progress_archive_202608.md)*
 
 ## Tâches Terminées
+- [x] [2026-12-30 23:30:00] - **Sélecteur de date de référence Performance Paper Trading** : `GET /api/portfolio/performance?since=YYYY-MM-DD` (validation ≥ 2026-07-26 et ≤ aujourd'hui, heure Europe/Paris), FIFO recalculé sur l'historique complet depuis la borne minimale avec filtrage des trades clôturés `exit_timestamp >= since`, champ `<input type="date">` persisté en `localStorage`. Suite de tests : `877 passed, 1 skipped`.
 - [x] [2026-12-30 23:00:00] - **Cartes performance Paper Trading (Réalisé / Total / Performance) ajoutées** : endpoint `GET /api/portfolio/performance` (FIFO Decimal sur `paper_transactions` depuis `2026-07-26T00:00:00+02:00`, + `SUM(paper_positions.pnl)`, base figée 2 400 €), 3 cartes dashboard, tests `tests/test_portfolio_performance.py` (`44 passed` ciblé, `869 passed, 1 skipped` suite hors DB/frontend).
 
 - [x] [2026-12-30 15:05:00] - **Purge DB prod Crypto/Bybit exécutée et vérifiée après déploiement du commit `3445bf4`** :

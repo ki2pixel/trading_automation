@@ -480,6 +480,39 @@ h1, h2, h3, h4 {
     grid-column: 1 / -1;
 }
 
+.kpi-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+}
+
+.date-field {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    color: var(--text-light);
+    font-size: 0.75rem;
+    font-weight: 600;
+}
+
+.kpi-date-input {
+    background: rgba(0, 0, 0, 0.25);
+    border: 1px solid var(--glass-border);
+    color: var(--text-main);
+    padding: 0.35rem 0.5rem;
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 0.78rem;
+    color-scheme: dark;
+}
+
+.kpi-date-input:focus {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+}
+
 /* Active Asset Analysis & Charts */
 .chart-section-container {
     padding: 1.5rem;

@@ -25,6 +25,41 @@ let lastTransactionTime = null;
 let lastEvaluationTime = null;
 let lastPriceTime = null;
 
+const PERFORMANCE_MIN_DATE = '2026-07-26';
+const PERFORMANCE_STORAGE_KEY = 'paperTraderPerformanceSince';
+
+const todayIsoDate = () => {
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const day = String(now.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+};
+
+const isValidPerformanceDate = (value) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const [year, month, day] = value.split('-').map(Number);
+    const parsed = new Date(year, month - 1, day);
+    if (
+        parsed.getFullYear() !== year ||
+        parsed.getMonth() !== month - 1 ||
+        parsed.getDate() !== day
+    ) {
+        return false;
+    }
+    return value >= PERFORMANCE_MIN_DATE && value <= todayIsoDate();
+};
+
+let performanceSince = null;
+try {
+    const storedSince = window.localStorage.getItem(PERFORMANCE_STORAGE_KEY);
+    if (storedSince && isValidPerformanceDate(storedSince)) {
+        performanceSince = storedSince;
+    }
+} catch (e) {
+    console.error('Error reading stored performance date', e);
+}
+
 // Modal Accessibility Helper
 export const setupModalAccessibility = (modal, closeSelectors, firstFocusSelector) => {
     if (!modal) return;
@@ -132,11 +167,52 @@ const renderPortfolioPerformance = (performance) => {
     }
 };
 
+export const initPerformanceDatePicker = () => {
+    const input = document.getElementById('performance-since');
+    if (!input) return;
+
+    input.min = PERFORMANCE_MIN_DATE;
+    input.max = todayIsoDate();
+    input.value = performanceSince || PERFORMANCE_MIN_DATE;
+
+    input.addEventListener('change', async () => {
+        const value = input.value;
+        if (!value) {
+            performanceSince = null;
+            try {
+                window.localStorage.removeItem(PERFORMANCE_STORAGE_KEY);
+            } catch (e) {
+                console.error('Error clearing stored performance date', e);
+            }
+            input.value = PERFORMANCE_MIN_DATE;
+            await fetchPortfolio();
+            return;
+        }
+
+        if (!isValidPerformanceDate(value)) {
+            showError(
+                'Invalid performance date.',
+                `Choose a date between ${PERFORMANCE_MIN_DATE} and ${todayIsoDate()}.`
+            );
+            input.value = performanceSince || PERFORMANCE_MIN_DATE;
+            return;
+        }
+
+        performanceSince = value;
+        try {
+            window.localStorage.setItem(PERFORMANCE_STORAGE_KEY, value);
+        } catch (e) {
+            console.error('Error storing performance date', e);
+        }
+        await fetchPortfolio();
+    });
+};
+
 export const fetchPortfolio = async () => {
     try {
         const [data, performance] = await Promise.all([
             getPortfolio(),
-            getPortfolioPerformance().catch((perfErr) => {
+            getPortfolioPerformance(performanceSince).catch((perfErr) => {
                 console.error('Error fetching portfolio performance', perfErr);
                 return null;
             })

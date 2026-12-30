@@ -5,19 +5,26 @@ Table de perspectives (partitionnement d'équivalence / valeurs limites, charte 
 | Case ID | Input / Precondition | Perspective | Expected Result | Notes |
 | :-- | :--- | :--- | :--- | :--- |
 | TC-N-01 | BUY 300 EUR puis SELL 306 EUR, open PnL +2,50 EUR | Équivalence - nominal | Réalisé +6 EUR, total +8,50 EUR, perf 0,3542 % | Base 2 400 EUR |
-| TC-N-02 | Transactions avant `reference_since` + transactions après | Équivalence - filtrage période | Seules les transactions >= seuil comptent | Seuil 26/07/2026 |
-| TC-B-01 | Transaction exactement à `reference_since` | Limite - borne inclusive | Transaction incluse | Comparaison >= |
-| TC-B-02 | Transaction 1 seconde avant `reference_since` | Limite - borne exclusive | Transaction exclue | Pas de fuite Phase 1 |
+| TC-N-02 | Trades clôturés avant `reference_since` + trades après | Équivalence - filtrage clôture | Seuls les trades clôturés >= seuil comptent | FIFO complet conservé |
+| TC-N-03 | Date `since` postérieure (ex: 01/10/2026) | Équivalence - date manuelle | Seuls les trades clôturés depuis cette date comptent | Paramètre API |
+| TC-B-01 | Trade clôturé exactement à `reference_since` | Limite - borne inclusive | Trade inclus | Comparaison >= |
+| TC-B-02 | Trade clôturé 1 seconde avant `reference_since` | Limite - borne exclusive | Trade exclu | Pas de fuite |
 | TC-B-03 | Aucune transaction, open PnL 0 | Limite - vide | Tous les montants à 0, perf 0 | Pas de division par zéro |
 | TC-B-04 | BUY sans SELL, open PnL négatif | Limite - position ouverte | Réalisé 0, total = open PnL | Aucun trade clôturé |
 | TC-B-05 | Vente partielle FIFO sur deux lots | Limite - FIFO partiel | Réalisé exact, reliquat non compté | Decimal |
+| TC-B-06 | BUY avant `reference_since`, SELL après | Limite - coût de revient historique | Trade clôturé retenu avec coût FIFO complet | Pas d'orphelin artificiel |
 | TC-E-01 | SELL sans BUY | Erreur - donnée incohérente | Réalisé 0, `orphan_sells_count = 1` | Signalement explicite |
 | TC-E-02 | `reference_capital` = 0 ou négatif | Erreur - configuration invalide | `ValueError` explicite | Fail-closed |
 | TC-E-03 | Frais explicites 0,10 % | Erreur - modèle de frais | Réalisé net = brut - frais | Paramétrable |
-| TC-API-N-01 | Endpoint avec transactions + open PnL | Équivalence - API nominale | HTTP 200, JSON complet, seuil SQL exact | Pool asyncpg mocké |
+| TC-API-N-01 | Endpoint avec transactions + open PnL | Équivalence - API nominale | HTTP 200, JSON complet, historique chargé depuis la borne min | Pool asyncpg mocké |
 | TC-API-N-02 | Tables vides, `open_pnl` NULL | Limite - vide/NULL | HTTP 200, montants à 0 | Fallback NULL |
-| TC-API-E-01 | Erreur PostgreSQL | Erreur - DB indisponible | HTTP 500 | Aucun détail interne |
-| TC-API-E-02 | Endpoint sans session | Erreur - auth | HTTP 401 JSON | Middleware existant |
+| TC-API-N-03 | `?since=2026-10-01` | Équivalence - date manuelle | `reference_since` = 01/10/2026 00:00 +02:00 | Offset été Paris |
+| TC-API-N-04 | `?since=2026-12-01` | Limite - offset hiver | `reference_since` = 01/12/2026 00:00 +01:00 | DST Paris |
+| TC-API-E-01 | `?since=2026-07-25` | Erreur - date antérieure au dépôt | HTTP 400 explicite | Borne min |
+| TC-API-E-02 | `?since=2099-01-01` | Erreur - date future | HTTP 400 explicite | Validation |
+| TC-API-E-03 | `?since=26-07-2026` | Erreur - format invalide | HTTP 422 | Validation FastAPI |
+| TC-API-E-04 | Erreur PostgreSQL | Erreur - DB indisponible | HTTP 500 | Aucun détail interne |
+| TC-API-E-05 | Endpoint sans session | Erreur - auth | HTTP 401 JSON | Middleware existant |
 """
 
 from datetime import datetime, timedelta, timezone
@@ -32,6 +39,7 @@ from fastapi.testclient import TestClient
 
 from backtest_engine.live.paper_trading.api import router
 from backtest_engine.live.paper_trading.reporting import (
+    PERFORMANCE_MIN_SINCE,
     PERFORMANCE_REFERENCE_CAPITAL,
     PERFORMANCE_REFERENCE_SINCE,
     T212_FEE_RATE,
@@ -74,6 +82,7 @@ def test_reference_constants_match_validated_phase_two_reset():
     assert PERFORMANCE_REFERENCE_SINCE == datetime(
         2026, 7, 26, 0, 0, tzinfo=timezone(timedelta(hours=2))
     )
+    assert PERFORMANCE_MIN_SINCE == PERFORMANCE_REFERENCE_SINCE
     assert PERFORMANCE_REFERENCE_CAPITAL == Decimal("2400")
 
 
@@ -135,20 +144,57 @@ def test_transaction_exactly_at_reference_boundary_is_included():
     assert result.closed_trades_count == 1
 
 
-def test_transaction_one_second_before_reference_is_excluded():
-    # Given: BUY une seconde avant la référence, SELL après (devient orphelin)
+def test_trade_closed_one_second_before_reference_is_excluded():
+    # Given: un trade clôturé une seconde avant la référence
     transactions = [
-        _tx(PERFORMANCE_REFERENCE_SINCE - timedelta(seconds=1), "BUY", "3", "100"),
+        _tx(PERFORMANCE_REFERENCE_SINCE - timedelta(minutes=2), "BUY", "3", "100"),
+        _tx(PERFORMANCE_REFERENCE_SINCE - timedelta(seconds=1), "SELL", "3", "101"),
+    ]
+
+    # When: calcul de performance
+    result = compute_portfolio_performance(transactions, Decimal("0"))
+
+    # Then: le trade clôturé avant la borne est exclu, sans orphelin artificiel
+    assert result.realized_pnl == Decimal("0.000000")
+    assert result.closed_trades_count == 0
+    assert result.orphan_sells_count == 0
+
+
+def test_trade_opened_before_reference_and_closed_after_keeps_full_fifo_cost_basis():
+    # Given: un BUY la veille de la référence et un SELL après la référence
+    transactions = [
+        _tx(PERFORMANCE_REFERENCE_SINCE - timedelta(days=1), "BUY", "3", "100"),
         _tx(PERFORMANCE_REFERENCE_SINCE + timedelta(minutes=1), "SELL", "3", "101"),
     ]
 
     # When: calcul de performance
     result = compute_portfolio_performance(transactions, Decimal("0"))
 
-    # Then: le BUY est exclu, le SELL est signalé orphelin, aucun PnL inventé
-    assert result.realized_pnl == Decimal("0.000000")
-    assert result.closed_trades_count == 0
-    assert result.orphan_sells_count == 1
+    # Then: le trade est retenu à sa clôture avec son coût de revient complet
+    assert result.realized_pnl == Decimal("3.000000")
+    assert result.closed_trades_count == 1
+    assert result.orphan_sells_count == 0
+
+
+def test_later_reference_date_filters_closed_trades_before_and_includes_after():
+    # Given: un trade clôturé avant octobre et un trade clôturé après octobre
+    october = datetime(2026, 10, 1, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+    transactions = [
+        _tx(datetime(2026, 9, 1, 9, 0, tzinfo=timezone.utc), "BUY", "3", "100"),
+        _tx(datetime(2026, 9, 2, 9, 0, tzinfo=timezone.utc), "SELL", "3", "110"),
+        _tx(datetime(2026, 10, 1, 9, 0, tzinfo=timezone.utc), "BUY", "3", "100"),
+        _tx(datetime(2026, 10, 2, 9, 0, tzinfo=timezone.utc), "SELL", "3", "105"),
+    ]
+
+    # When: calcul avec une date de référence postérieure
+    result = compute_portfolio_performance(
+        transactions, Decimal("0"), reference_since=october
+    )
+
+    # Then: seul le trade clôturé en octobre (+15 EUR) est retenu
+    assert result.realized_pnl == Decimal("15.000000")
+    assert result.closed_trades_count == 1
+    assert result.reference_since == october
 
 
 def test_empty_input_returns_zero_metrics_without_division_error():
@@ -213,6 +259,22 @@ def test_orphan_sell_is_reported_explicitly():
     assert result.realized_pnl == Decimal("0.000000")
     assert result.orphan_sells_count == 1
     assert result.closed_trades_count == 0
+
+
+def test_orphan_before_reference_is_not_counted_in_selected_period():
+    # Given: une vente orpheline antérieure à la date choisie
+    october = datetime(2026, 10, 1, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+    transactions = [
+        _tx(datetime(2026, 9, 1, 9, 0, tzinfo=timezone.utc), "SELL", "5", "100"),
+    ]
+
+    # When: calcul avec une date de référence postérieure
+    result = compute_portfolio_performance(
+        transactions, Decimal("0"), reference_since=october
+    )
+
+    # Then: l'orphelin hors période n'est pas imputé à la période sélectionnée
+    assert result.orphan_sells_count == 0
 
 
 @pytest.mark.parametrize("bad_capital", [Decimal("0"), Decimal("-1")])
@@ -296,10 +358,10 @@ def test_api_nominal_returns_complete_portfolio_performance(mock_get_pool):
     assert data["closed_trades_count"] == 1
     assert data["orphan_sells_count"] == 0
 
-    # Le seuil de référence est poussé dans la requête SQL
+    # L'historique est chargé depuis la borne minimale, pas depuis la date choisie
     fetch_args = mock_conn.fetch.await_args.args
     assert "WHERE timestamp >= $1" in fetch_args[0]
-    assert fetch_args[1] == PERFORMANCE_REFERENCE_SINCE
+    assert fetch_args[1] == PERFORMANCE_MIN_SINCE
 
 
 @patch("backtest_engine.live.paper_trading.api._get_pool")
@@ -320,6 +382,90 @@ def test_api_empty_tables_and_null_open_pnl_return_zeros(mock_get_pool):
     assert data["performance_pct"] == 0.0
     assert data["closed_trades_count"] == 0
     assert data["orphan_sells_count"] == 0
+
+
+@patch("backtest_engine.live.paper_trading.api._get_pool")
+def test_api_since_manual_date_sets_reference_and_keeps_full_history(mock_get_pool):
+    # Given: un BUY avant octobre et son SELL après octobre
+    buy_ts = datetime(2026, 9, 15, 9, 0, tzinfo=timezone.utc)
+    sell_ts = datetime(2026, 10, 5, 9, 0, tzinfo=timezone.utc)
+    tx_rows = [
+        {
+            "timestamp": buy_ts,
+            "asset": "nvo",
+            "strategy_name": "momentum_based_zigzag",
+            "action": "BUY",
+            "qty": Decimal("3"),
+            "price": Decimal("100"),
+            "total_value": Decimal("300"),
+        },
+        {
+            "timestamp": sell_ts,
+            "asset": "nvo",
+            "strategy_name": "momentum_based_zigzag",
+            "action": "SELL",
+            "qty": Decimal("3"),
+            "price": Decimal("105"),
+            "total_value": Decimal("315"),
+        },
+    ]
+    mock_pool, mock_conn = _mock_pool_returning(tx_rows, {"open_pnl": Decimal("0")})
+    mock_get_pool.return_value = mock_pool
+
+    # When: l'utilisateur sélectionne le 01/10/2026
+    response = client.get("/api/portfolio/performance?since=2026-10-01")
+
+    # Then: le trade clôturé en octobre est valorisé avec son coût FIFO de septembre
+    assert response.status_code == 200
+    data = response.json()
+    assert data["reference_since"] == "2026-10-01T00:00:00+02:00"
+    assert data["realized_pnl"] == 15.0
+    assert data["total_pnl"] == 15.0
+    assert data["closed_trades_count"] == 1
+    assert mock_conn.fetch.await_args.args[1] == PERFORMANCE_MIN_SINCE
+
+
+@patch("backtest_engine.live.paper_trading.api._get_pool")
+def test_api_since_winter_date_uses_paris_standard_offset(mock_get_pool):
+    # Given: une date d'hiver (Europe/Paris en UTC+1)
+    mock_pool, _ = _mock_pool_returning([], {"open_pnl": Decimal("0")})
+    mock_get_pool.return_value = mock_pool
+
+    # When: appel avec le 01/12/2026
+    response = client.get("/api/portfolio/performance?since=2026-12-01")
+
+    # Then: la borne est bien minuit heure de Paris en hiver
+    assert response.status_code == 200
+    assert response.json()["reference_since"] == "2026-12-01T00:00:00+01:00"
+
+
+def test_api_since_before_deposit_date_returns_400():
+    # Given: une date antérieure au dépôt du 25/07/2026
+    # When: appel avec le 25/07/2026
+    response = client.get("/api/portfolio/performance?since=2026-07-25")
+
+    # Then: HTTP 400 avec message explicite, sans accès DB
+    assert response.status_code == 400
+    assert response.json()["detail"] == "since must be on or after 2026-07-26"
+
+
+def test_api_since_future_date_returns_400():
+    # Given: une date future
+    # When: appel avec une date en 2099
+    response = client.get("/api/portfolio/performance?since=2099-01-01")
+
+    # Then: HTTP 400 explicite
+    assert response.status_code == 400
+    assert response.json()["detail"] == "since must not be in the future"
+
+
+def test_api_since_invalid_format_returns_422():
+    # Given: un format de date invalide
+    # When: appel avec une chaîne non ISO
+    response = client.get("/api/portfolio/performance?since=26-07-2026")
+
+    # Then: FastAPI rejette la query en 422
+    assert response.status_code == 422
 
 
 @patch("backtest_engine.live.paper_trading.api._get_pool")
@@ -348,13 +494,18 @@ def test_frontend_declares_three_performance_cards_and_api_wiring():
     html = (static_dir / "index.html").read_text(encoding="utf-8")
     api_js = (static_dir / "js/api.js").read_text(encoding="utf-8")
     dashboard_js = (static_dir / "js/modules/dashboard.js").read_text(encoding="utf-8")
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
 
-    # When/Then: les 3 cartes et le nouvel endpoint sont câblés
+    # When/Then: les 3 cartes, le champ date et le nouvel endpoint sont câblés
     for element_id in (
         "kpi-t212-realized-pnl",
         "kpi-t212-total-pnl",
         "kpi-t212-performance",
+        "performance-since",
     ):
         assert f'id="{element_id}"' in html
     assert "/api/portfolio/performance" in api_js
+    assert "since=" in api_js
     assert "getPortfolioPerformance" in dashboard_js
+    assert "initPerformanceDatePicker" in dashboard_js
+    assert "initPerformanceDatePicker" in app_js

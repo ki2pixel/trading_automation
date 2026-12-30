@@ -2,6 +2,11 @@
 
 *Note: Les entrées antérieures sont archivées dans [decisionLog_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/decisionLog_archive_202608.md)*
 
+## [2026-12-30 23:30:00] - Date de référence de performance ajustable sans réécrire le FIFO historique
+- **Décision** : ajouter `?since=YYYY-MM-DD` à `GET /api/portfolio/performance`, borner la date à `[2026-07-26, aujourd'hui]` en `Europe/Paris`, charger tout l'historique depuis `PERFORMANCE_MIN_SINCE` et sélectionner les trades clôturés dont `exit_timestamp >= since`. Le latent reste le PnL courant des positions ouvertes.
+- **Justification** : filtrer les transactions avant le FIFO créait des ventes orphelines et un coût de revient faux pour les positions ouvertes avant la date choisie. Le latent historique exigerait des snapshots de NAV (hors périmètre).
+- **Interface** : champ `<input type="date">` dans la carte T212 Performance, persisté par navigateur dans `localStorage`.
+
 ## [2026-12-30 23:00:00] - Performance paper calculée sur le ledger stratégie, pas sur le NAV hybride T212
 - **Décision** : les cartes Réalisé / Total / Performance utilisent `paper_transactions` (FIFO Decimal depuis `2026-07-26T00:00:00+02:00`) et `SUM(paper_positions.pnl)`, avec `reference_capital = 2400 €` figé (8 buckets × 300 €).
 - **Justification** : avec `T212_PAPER_ROUTING_ENABLED=true`, `paper_cash_balance` est synchronisé sur `cash.availableToTrade` T212 et les micro-positions/reliquats de suivi ne figurent pas dans `paper_positions` ; `total_nav` est donc hybride et ne doit pas servir de base à `NAV - 5000`.

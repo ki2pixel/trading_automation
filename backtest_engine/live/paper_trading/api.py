@@ -9,8 +9,9 @@ import time
 import hmac
 import hashlib
 import uuid
-from datetime import timezone, datetime
+from datetime import date, datetime, time as dt_time, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 import asyncpg
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse, RedirectResponse, JSONResponse
@@ -18,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, model_validator, Field
 from typing import Any
 
 from backtest_engine.live.paper_trading.reporting import (
+    PERFORMANCE_MIN_SINCE,
     PERFORMANCE_REFERENCE_CAPITAL,
     PERFORMANCE_REFERENCE_SINCE,
     T212_FEE_RATE,
@@ -204,9 +206,29 @@ async def get_portfolio():
         raise
 
 
+_PARIS_TZ = ZoneInfo("Europe/Paris")
+
+
+def _parse_performance_since(since: date | None) -> datetime:
+    """Valide la date de référence (>= 2026-07-26, <= aujourd'hui, heure de Paris)."""
+    if since is None:
+        return PERFORMANCE_REFERENCE_SINCE
+    candidate = datetime.combine(since, dt_time.min, tzinfo=_PARIS_TZ)
+    min_since = PERFORMANCE_MIN_SINCE.astimezone(_PARIS_TZ)
+    if candidate < min_since:
+        raise HTTPException(
+            status_code=400,
+            detail=f"since must be on or after {min_since.date().isoformat()}",
+        )
+    if since > datetime.now(_PARIS_TZ).date():
+        raise HTTPException(status_code=400, detail="since must not be in the future")
+    return candidate
+
+
 @router.get("/portfolio/performance")
-async def get_portfolio_performance():
+async def get_portfolio_performance(since: date | None = None):
     """Performance stratégie paper : réalisé FIFO + latent, base 2 400 € figée."""
+    reference_since = _parse_performance_since(since)
     pool = await _get_pool()
     try:
         async with pool.acquire() as conn:
@@ -215,7 +237,7 @@ async def get_portfolio_performance():
                 "FROM paper_transactions "
                 "WHERE timestamp >= $1 "
                 "ORDER BY timestamp ASC, id ASC",
-                PERFORMANCE_REFERENCE_SINCE,
+                PERFORMANCE_MIN_SINCE,
             )
             open_row = await conn.fetchrow(
                 "SELECT COALESCE(SUM(pnl), 0) AS open_pnl FROM paper_positions"
@@ -240,7 +262,7 @@ async def get_portfolio_performance():
             transactions,
             open_pnl,
             reference_capital=PERFORMANCE_REFERENCE_CAPITAL,
-            reference_since=PERFORMANCE_REFERENCE_SINCE,
+            reference_since=reference_since,
             fee_rate=T212_FEE_RATE,
         )
         return {
