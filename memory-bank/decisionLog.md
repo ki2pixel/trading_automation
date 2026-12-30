@@ -2,6 +2,14 @@
 
 *Note: Les entrées antérieures sont archivées dans [decisionLog_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/decisionLog_archive_202608.md)*
 
+## [2026-12-30 14:45:00] - Retrait définitif du portefeuille Crypto (Bybit EU USDC) et bascule mono-Trading 212
+
+1. **Option A — suppression définitive** : retrait du connecteur Bybit, du pipeline de conversion USDC→EUR, des tests/scripts/baselines crypto et des docs actives crypto. Aucun flag de réactivation ni code mort conservé.
+2. **Purge DB one-shot** : `scripts/purge_crypto_legacy_data.py` transactionnel, fail-closed (dry-run par défaut ; `--confirm` requis ; `--force` pour outrepasser un blocker après inspection). Cible tickers `usdt`/`usdc`, source `bybit`, tables `conversion_accumulator`/`conversion_audit_log`, colonne `secured_balance`, et enregistre `schema_version=6`. Les données actions Trading 212 sont conservées.
+3. **Ordre de déploiement impératif** : déployer le code T212-only avant la purge DB (sinon l'ancien `signal_executor` lève `PortfolioUpdateError` sans ligne `bybit`). Supprimer ensuite les variables Render `BYBIT_*`/`BYBIT_CONVERSION_*` et le bloc Bybit du `.env` local.
+4. **Frais et reporting** : Trading 212 0 % par défaut ; suppression de `BYBIT_FEE_RATE` ; CLI `paper_trading_report.py` avec `--fee-rate` Decimal (défaut 0) pour un taux explicite optionnel.
+5. **Documentation** : rapports historiques contenant du crypto déplacés sous `docs/audit/old/` (archives) ; `AGENTS.md`, `.agents/skills/` et guides actifs alignés mono-broker Trading 212.
+
 ## [2026-08-27 13:15:00] - Résolution de l'Incompatibilité VectorBT / Plotly 7 (`scattermapbox`)
 - **Décision** :
   1. **Pinning Dépendances Live** : Ajouter `plotly>=6.0,<7` dans `requirements-live.txt` pour aligner les dépendances de production sur `requirements-backtest.txt` et interdire à pip d'installer Plotly 7.0.0+ sur Render.

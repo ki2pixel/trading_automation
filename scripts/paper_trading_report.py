@@ -2,7 +2,7 @@
 
 Extrait l'historique de ``paper_transactions``, l'apparie en FIFO par couple
 (asset, stratégie) et restitue un bilan Markdown/JSON prêt à intégrer au suivi
-de progression (`docs/live_and_paper_trading/paper_trading_progression.md`).
+de progression (`docs/audit/old/paper_trading_progression_2026-12-01.md`).
 
 La connexion est ouverte en mode ``readonly`` : ce script ne peut pas muter la
 base. Il n'écrit jamais l'URL de connexion dans ses sorties (seul le host est
@@ -39,7 +39,6 @@ except ImportError:
 import psycopg2  # noqa: E402
 
 from backtest_engine.live.paper_trading.reporting import (  # noqa: E402
-    BYBIT_FEE_RATE,
     T212_FEE_RATE,
     ClosedTrade,
     Transaction,
@@ -297,7 +296,7 @@ def _render_markdown(
     lines.append("| Métrique | Valeur |")
     lines.append("| :--- | ---: |")
     lines.append(f"| PnL brut (T212, 0.00%) | {_money(Decimal(kpis['gross_pnl']))} EUR |")
-    lines.append(f"| Frais simulés Bybit (0.10%) | {_money(Decimal(kpis['total_fees']))} EUR |")
+    lines.append(f"| Frais simulés | {_money(Decimal(kpis['total_fees']))} EUR |")
     lines.append(f"| PnL net simulé | {_money(Decimal(kpis['net_pnl']))} EUR |")
     lines.append(f"| Win rate | {kpis['win_rate']} % ({kpis['wins']} G / {kpis['losses']} P) |")
     lines.append(f"| Gain moyen | {_money(Decimal(kpis['avg_win']))} EUR ({kpis['avg_win_pct']} %) |")
@@ -493,12 +492,12 @@ def main() -> int:
                         help=f"Début de fenêtre ISO 8601 avec fuseau (défaut: {PHASE_2_START})")
     parser.add_argument("--until", type=_parse_iso, default=None, help="Fin de fenêtre ISO 8601 avec fuseau")
     parser.add_argument("--asset", default=None, help="Filtre sur un actif unique")
-    parser.add_argument("--fee-mode", choices=("bybit", "t212"), default="bybit",
-                        help="Modèle de frais du stress test (défaut: bybit 0.10%%)")
+    parser.add_argument("--fee-rate", type=Decimal, default=T212_FEE_RATE,
+                        help="Taux de frais appliqué au stress test (défaut: 0 = Trading 212)")
     parser.add_argument("--json", dest="json_path", default=None, help="Chemin d'export JSON")
     args = parser.parse_args()
 
-    fee_rate = BYBIT_FEE_RATE if args.fee_mode == "bybit" else T212_FEE_RATE
+    fee_rate = args.fee_rate
     conn = _connect_readonly()
     try:
         report, trades, orphans, open_lots = build_report(conn, args.since, args.until, args.asset, fee_rate)

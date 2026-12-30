@@ -15,11 +15,11 @@ L'agent possédant cette compétence gère les interactions de bas niveau avec l
   - Live : `https://live.trading212.com/api/v0` (Trading réel)
   - Sélectionnés dynamiquement via la variable d'environnement `T212_ENV` (valeurs `demo` ou `live`).
 - **Sécurisation et Isolation (Failsafe SHA256)**:
-  - Validation stricte des hashes SHA256 des clés Bybit/T212 pour interdire formellement le mélange d'environnements (utiliser une clé de Demo en Prod ou inversement). Les hashes attendus sont configurés via `EXPECTED_T212_DEMO_KEY_HASH` et `EXPECTED_T212_LIVE_KEY_HASH`.
+  - Validation stricte des hashes SHA256 des clés Trading 212 pour interdire formellement le mélange d'environnements (utiliser une clé de Demo en Prod ou inversement). Les hashes attendus sont configurés via `EXPECTED_T212_DEMO_KEY_HASH` et `EXPECTED_T212_LIVE_KEY_HASH`.
 - **Contrainte de Devise Unique (EUR)**:
   - Le compte Trading 212 utilise une devise unique (ex: EUR). Afin d'éviter les rejets de transaction pour les devises non supportées en direct, tous les actifs doivent être mappés vers des instruments libellés dans cette devise (ex: Novartis en USD `NVS` ou CHF `NOVNs_EQ` est mappé vers `NOTd1_EQ` en EUR sur Xetra via `resolver.py` et la table statique `T212_STATIC_MAPPING` définie dans `utils.py`).
 - **Idempotence & Réconciliation**:
-  - Les requêtes d'ordres ne sont pas nativement idempotentes sur l'API Trading 212. L'idempotence est garantie par un verrou Redis SETNX `lock:t212:order:{ticker}` expirat dans 15 secondes.
+  - Les requêtes d'ordres ne sont pas nativement idempotentes sur l'API Trading 212. L'idempotence est garantie par un verrou Redis SETNX `lock:t212:order:{client_order_id}` expirant après 5 secondes.
   - Avant de soumettre ou de retenter un ordre en échec, effectuer une réconciliation en interrogeant les positions en cours (`get_positions()`) et comparer la quantité actuelle avec la quantité attendue pour éviter les exécutions en doublon.
 - **Gestion du Rate-Limiting & Timeouts**:
   - Limite officielle : 50 requêtes/minute.

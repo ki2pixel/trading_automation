@@ -165,7 +165,7 @@ Toutes les informations pratiques sont regroupées dans la documentation :
 
 ## Live & Paper Trading Engine
 
-Le moteur de **Paper Trading** et les modules d'**Ingestion Live** constituent l'infrastructure temps réel pour exécuter vos algorithmes sur des comptes de démonstration Trading 212 et Bybit EU. Ce système découple la collecte asynchrone des prix (via Redis et PostgreSQL) de l'évaluation synchrone des signaux de trading et de la gestion de portefeuille (calcul NAV, règles de sorties avancées).
+Le moteur de **Paper Trading** et les modules d'**Ingestion Live** constituent l'infrastructure temps réel pour exécuter vos algorithmes sur des comptes de démonstration Trading 212. Ce système découple la collecte asynchrone des prix (via Redis et PostgreSQL) de l'évaluation synchrone des signaux de trading et de la gestion de portefeuille (calcul NAV, règles de sorties avancées).
 
 Toutes les informations sur le fonctionnement et le déploiement du moteur de paper trading sont disponibles dans la documentation :
 - 📈 **[Architecture temps réel](./docs/live_and_paper_trading/README.md)** : Fonctionnement bi-broker, fallbacks de prix, Kelly sizing et BrokerSimulator live.

@@ -11,9 +11,9 @@ Cette spécialisation concerne la traduction de décisions de trading abstraites
 ## 2. Principes Fondamentaux & Contraintes
 
 - **Machine à États (FSM)**: Un ordre a un cycle de vie strict. Il ne peut jamais passer magiquement de `Submitted` à `Canceled` sans validation par l'exchange. Gérer les états: `PENDING`, `SUBMITTED`, `FILLED`, `PARTIAL`, `CANCELED`, `REJECTED`, `FAILED`.
-- **Idempotence stricte (UUID v4)**: L'utilisation d'UUID v4 standardisés de 36 caractères est obligatoire pour l'identifiant client unique (`client_order_id` ou `orderLinkId`). En cas de retour d'erreur d'identifiant d'ordre existant (ex: code de retour de doublon `110071` sur Bybit), le routeur doit obligatoirement interroger l'état de l'ordre existant (`/v5/order/realtime` puis `/v5/order/history`) pour récupérer son statut réel et éviter un double spend.
+- **Idempotence stricte (UUID v4)**: L'utilisation d'UUID v4 standardisés de 36 caractères est obligatoire pour l'identifiant client unique (`client_order_id`). En cas de timeout réseau ou d'erreur ambiguë après soumission, le routeur doit obligatoirement interroger l'état réel de l'ordre auprès du courtier (ordres actifs puis historique) avant tout rejeu pour éviter un double spend.
 - **Routage Actif & Timeouts**: Choisir le courtier adéquat selon la commission, la liquidité et la disponibilité. Chaque appel d'API vers le broker doit comporter un timeout réseau centralisé (ex: `NETWORK_TIMEOUT_DEFAULT = 10.0`).
-- **Précision Financière (Live)**: L'utilisation de `float` est **strictement interdite** pour représenter des prix, des quantités ou des montants dans ce module. Utilisez toujours `decimal.Decimal` (ex: commissions Bybit Spot fixées à 0.1000%, Trading 212 à 0.0000%).
+- **Précision Financière (Live)**: L'utilisation de `float` est **strictement interdite** pour représenter des prix, des quantités ou des montants dans ce module. Utilisez toujours `decimal.Decimal` (ex: commission Trading 212 à 0.0000%).
 - **Transactional Logging**: Chaque exécution Live d'un ordre doit être tracée par un logging transactionnel structuré (format JSON) avec les clés suivantes : `timestamp_utc`, `order_id`, `symbole`, `quantité`, `prix`, `statut`.
 
 ## 3. Schémas de Référence (Patterns)
@@ -88,9 +88,10 @@ async def submit_order_safely(broker_client, order: TradeOrder) -> TradeOrder:
         }))
         
     except Exception as e:
-        # En cas d'erreur indiquant un doublon d'ID client (ex: ret_code 110071 sur Bybit)
-        if getattr(e, "ret_code", None) == 110071:
-            logger.warning(f"Doublon d'ID client détecté pour {order.client_order_id}, récupération de l'état...")
+        # En cas d'erreur ambiguë (timeout réseau ou identifiant déjà soumis),
+        # interroger l'état réel de l'ordre avant tout rejeu.
+        if isinstance(e, (TimeoutError, ConnectionError)):
+            logger.warning(f"Résultat ambigu pour {order.client_order_id}, récupération de l'état...")
             return await recover_order_state(broker_client, order)
         
         order.status = OrderStatus.FAILED
@@ -112,10 +113,10 @@ async def recover_order_state(broker_client, order: TradeOrder) -> TradeOrder:
         if orders:
             existing = orders[0]
             order.broker_order_id = existing.get("order_id")
-            bybit_status = existing.get("status")
-            if bybit_status == "Filled":
+            broker_status = existing.get("status")
+            if broker_status == "Filled":
                 order.status = OrderStatus.FILLED
-            elif bybit_status == "Canceled":
+            elif broker_status == "Canceled":
                 order.status = OrderStatus.CANCELED
             else:
                 order.status = OrderStatus.SUBMITTED

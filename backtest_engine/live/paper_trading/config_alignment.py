@@ -2,7 +2,7 @@
 
 Ce module planifie les écarts entre l'état vivant de ``paper_strategy_configs``
 et le portefeuille certifié documenté dans
-``docs/live_and_paper_trading/paper_trading_progression.md`` (§2.B) :
+``docs/audit/old/paper_trading_progression_2026-12-01.md`` (§2.B) :
 
     - désactivation d'un trailing stop activé sans paramètres certifiés, dont les
       défauts implicites (0.5 % / 0.5 %) plafonnent les gains bien en deçà des

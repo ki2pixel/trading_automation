@@ -103,7 +103,7 @@ class _MiniCursor:
         if self._mode == "positions":
             return []
         if self._mode == "balances":
-            return [("bybit", Decimal("5000"), Decimal("5000"))]
+            return [("trading212", Decimal("5000"), Decimal("5000"))]
         if self._mode == "candles":
             return list(self._candle_rows)
         return []
@@ -460,7 +460,7 @@ class TestLiveDependenciesAndCycleGC:
     def test_signal_executor_runs_feature_cache_clear_and_gc_only_when_evals_ran(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Given: Un executor avec 0 config (repos nocturne) puis 1 config active sur BTCUSDT
+        # Given: Un executor avec 0 config (repos nocturne) puis 1 config active sur AAPL
         monkeypatch.delenv(EVAL_WORKERS_ENV, raising=False)
         executor = SignalExecutor(is_market_open_func=lambda _: True)
 
@@ -481,11 +481,11 @@ class TestLiveDependenciesAndCycleGC:
             # When (2): Cycle avec 1 stratégie évaluée
             base = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
             candles = [
-                ("BTCUSDT", base + timedelta(minutes=i), 100.0, 101.0, 99.0, 100.5)
+                ("AAPL", base + timedelta(minutes=i), 100.0, 101.0, 99.0, 100.5)
                 for i in range(1500)
             ]
             configs = [
-                (1, "strat_a", "BTCUSDT", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
+                (1, "strat_a", "AAPL", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
             ]
 
             def _run_strat(**kwargs: Any) -> _DummyRunResult:

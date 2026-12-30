@@ -5,9 +5,8 @@ Table de perspectives de test (Partitionnement d'equivalence / Valeurs limites) 
 | Case ID | Input / Precondition | Perspective (Equivalence / Boundary) | Expected Result | Notes |
 |---------|----------------------|---------------------------------------|-----------------|-------|
 | TC-N-01 | `PeriodicGate(3600.0)` horloge `100 -> 3700` | Equivalence - nominale | `True` initialement, `False` < 3600s, `True` a `3700.0` | Delai exact |
-| TC-N-02 | `PeriodicGate` multi-cles (`btcusdc` / `ethusdc`) et `reset` | Equivalence - isolation | `record(k1)` laisse `k2` actif ; `reset(k1)` re-arme `k1` seul | Cle par actif |
+| TC-N-02 | `PeriodicGate` multi-cles (`aapl` / `msft`) et `reset` | Equivalence - isolation | `record(k1)` laisse `k2` actif ; `reset(k1)` re-arme `k1` seul | Cle par actif |
 | TC-N-03 | `Trading212PriceIngestor._write_cache` x2 (< 3600s) | Equivalence - throttle | 1er appel execute `DELETE FROM live_candles_1m`, 2e le saute | Upsert batch conserve |
-| TC-N-04 | `BybitPriceIngestor.poll_and_cache` x2 (< 3600s) | Equivalence - throttle | 1er appel execute `DELETE FROM live_candles_1m`, 2e le saute | Gate par symbole |
 | TC-N-05 | `PaperTradingEngine` cycles rapides / eval x2 (< 3600s) | Equivalence - throttle | `purge_old_evaluations` appelee 1 seule fois, commits preserves | Constante 3600s |
 | TC-N-06 | `SignalExecutor.evaluate_and_execute_strategies` ferme x2 puis ouvert puis ferme | Equivalence - logs & reset | 1 log `MARKET_CLOSED` en boucle fermee, reset a l'ouverture | Cooldown 1800s |
 | TC-N-07 | `SignalExecutor.update_portfolio_nav` identique puis NAV modifie puis heartbeat >= 300s | Equivalence - ecritures NAV | 2e appel identique saute `UPDATE`, changement/heartbeat ecrit | Heartbeat 300s |
@@ -16,10 +15,8 @@ Table de perspectives de test (Partitionnement d'equivalence / Valeurs limites) 
 | TC-B-01 | `PeriodicGate(0)` avant et apres `record()` | Limite - 0 | `is_due()` retourne toujours `True` | Throttle desactive |
 | TC-B-02 | `PeriodicGate(3600.0)` a `t + 3599.999` | Limite - juste sous seuil | `is_due()` retourne `False` | Evite purge prematuree |
 | TC-B-03 | `PeriodicGate` avec cles `None` et `""` | Limite - NULL / vide | Cles `None` et `""` isolees sans collision | - |
-| TC-B-04 | `BybitPriceIngestor.poll_and_cache` avec ticker vide `{}` | Limite - entree vide | Gate non enregistree (`is_due` reste `True`), 0 `DELETE` | Fail-safe |
 | TC-E-01 | `PeriodicGate(-1.0)` | Erreur - valeur negative (-1) | Leve `ValueError` avec message explicite | Validation constructeur |
 | TC-E-02 | `Trading212PriceIngestor._write_cache` avec echec `conn.commit()` | Erreur - rollback DB | Gate non marquee (`is_due()` reste `True`) pour reessai | Pas de perte de purge |
-| TC-E-03 | `BybitPriceIngestor.poll_and_cache` avec echec `conn.commit()` | Erreur - rollback DB | Gate par symbole reste `True` pour reessai au prochain poll | Pas de perte de purge |
 | TC-E-04 | `PaperTradingEngine._commit_with_periodic_eval_purge` sur `OperationalError` au commit | Erreur - panne DB | Propage `OperationalError` avec message et laisse la gate due | Reessai cycle suivant |
 | TC-E-05 | `SignalExecutor._maybe_persist_nav_totals` sur `OperationalError` lors de `execute` | Erreur - panne DB | Propage `OperationalError` et ne corrompt pas `_last_nav_snapshot` | Snapshot intact |
 | TC-E-06 | `db_setup.init_db()` avec `v5_applied=True` puis `DATABASE_URL=""` | Limite - idempotence & vide | Ignore `DROP INDEX` / `INSERT v5` si deja applique ; noop si URL vide | Secu demarrage |
@@ -35,8 +32,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backtest_engine.live.bybit.config import BybitConfig
-from backtest_engine.live.bybit.ingestor import BybitPriceIngestor
 from backtest_engine.live.ingestion.base import CANDLES_PURGE_INTERVAL_SECONDS
 from backtest_engine.live.paper_trading import db_setup
 from backtest_engine.live.paper_trading.api import router as paper_api_router
@@ -60,11 +55,11 @@ def test_periodic_gate_nominal_interval_keys_and_reset():
     gate = PeriodicGate(3600.0, clock=lambda: now[0])
 
     # When: Premier controle, enregistrement, attente inferieure puis egale au delai
-    due_initial = gate.is_due("btcusdc")
-    gate.record("btcusdc")
-    due_other_key = gate.is_due("ethusdc")
+    due_initial = gate.is_due("aapl")
+    gate.record("aapl")
+    due_other_key = gate.is_due("msft")
     now[0] = 3700.0
-    due_exact = gate.is_due("btcusdc")
+    due_exact = gate.is_due("aapl")
 
     # Then: Chaque cle est isolee et l'echeance exacte est respectee
     assert due_initial is True
@@ -72,14 +67,14 @@ def test_periodic_gate_nominal_interval_keys_and_reset():
     assert due_exact is True
 
     # When: Re-enregistrement suivi d'un reset explicite sur une seule cle
-    gate.record("btcusdc")
-    gate.record("ethusdc")
-    assert gate.is_due("btcusdc") is False
-    gate.reset("btcusdc")
+    gate.record("aapl")
+    gate.record("msft")
+    assert gate.is_due("aapl") is False
+    gate.reset("aapl")
 
     # Then: Seule la cle reinitialisee redevient due immediatement
-    assert gate.is_due("btcusdc") is True
-    assert gate.is_due("ethusdc") is False
+    assert gate.is_due("aapl") is True
+    assert gate.is_due("msft") is False
 
 
 def test_periodic_gate_boundary_zero_epsilon_and_none_empty_keys():
@@ -118,7 +113,7 @@ def test_periodic_gate_negative_interval_raises_value_error():
 
 
 # =====================================================================
-# 2. Ingesteurs Trading 212 & Bybit (TC-N-03, TC-N-04, TC-B-04, TC-E-02, TC-E-03)
+# 2. Ingesteur Trading 212 (TC-N-03, TC-E-02)
 # =====================================================================
 
 
@@ -180,83 +175,6 @@ def test_t212_write_cache_commit_failure_does_not_mark_purge_gate(tmp_path):
     # Then: La gate reste due afin que l'ecriture suivante retente la purge
     assert ingestor._should_purge_candles() is True
     assert any("DELETE FROM live_candles_1m" in c[0][0] for c in mock_cur.execute.call_args_list)
-
-
-def test_bybit_poll_and_cache_throttles_per_symbol_and_handles_empty_or_commit_error(tmp_path):
-    # Given: Un ingesteur Bybit sans acces reseau/DB reel
-    with (
-        patch("dotenv.load_dotenv"),
-        patch.object(BybitConfig, "_load_dotenv", lambda self: None),
-        patch.dict(
-            "os.environ",
-            {
-                "BYBIT_ENV": "testnet",
-                "BYBIT_PRICE_CACHE_PATH": str(tmp_path / "bybit_prices.json"),
-            },
-        ),
-        patch.object(BybitPriceIngestor, "_init_db"),
-    ):
-        BybitConfig()
-        mock_client = MagicMock()
-        mock_client.get_ticker_price.return_value = {
-            "result": {"list": [{"symbol": "BTCUSDC", "lastPrice": "95000.0"}]}
-        }
-        mock_client.get_klines.return_value = {
-            "result": {"list": [["1700000000000", "94900", "95100", "94800", "95000", "10"]]}
-        }
-        ingestor = BybitPriceIngestor(client=mock_client, symbols=["BTCUSDC"], cache_path=str(tmp_path / "bybit.json"))
-
-    mock_cm, mock_conn, mock_cur = _build_mock_sync_db_cm()
-
-    with (
-        patch("backtest_engine.live.bybit.ingestor.get_db_connection", return_value=mock_cm),
-        patch("backtest_engine.live.bybit.ingestor.get_redis_client", return_value=None),
-    ):
-        # When (TC-N-04): Deux polls consecutifs pour BTCUSDC dans la meme heure
-        ingestor.poll_and_cache()
-        ingestor.poll_and_cache()
-
-    # Then: Un seul DELETE live_candles_1m est execute pour btcusdc
-    delete_calls = [
-        call for call in mock_cur.execute.call_args_list
-        if "DELETE FROM live_candles_1m" in call[0][0]
-    ]
-    assert len(delete_calls) == 1
-    assert mock_conn.commit.call_count == 2
-
-    # Given (TC-B-04): Nouvelle gate + reponse ticker vide
-    ingestor._get_candles_purge_gate().reset("btcusdc")
-    mock_cur.execute.reset_mock()
-    mock_client.get_ticker_price.return_value = {"result": {"list": []}}
-    mock_client.get_klines.return_value = {"result": {"list": []}}
-
-    with (
-        patch("backtest_engine.live.bybit.ingestor.get_db_connection", return_value=mock_cm),
-        patch("backtest_engine.live.bybit.ingestor.get_redis_client", return_value=None),
-    ):
-        result = ingestor.poll_and_cache()
-
-    # Then: Aucun DELETE et la gate reste non enregistree
-    assert result == {}
-    assert ingestor._should_purge_candles("btcusdc") is True
-
-    # Given (TC-E-03): Ticker valide mais commit DB en erreur
-    mock_client.get_ticker_price.return_value = {
-        "result": {"list": [{"symbol": "BTCUSDC", "lastPrice": "95100.0"}]}
-    }
-    mock_client.get_klines.return_value = {
-        "result": {"list": [["1700000060000", "95000", "95200", "94950", "95100", "12"]]}
-    }
-    mock_conn.commit.side_effect = psycopg2.OperationalError("bybit commit failed")
-
-    with (
-        patch("backtest_engine.live.bybit.ingestor.get_db_connection", return_value=mock_cm),
-        patch("backtest_engine.live.bybit.ingestor.get_redis_client", return_value=None),
-    ):
-        ingestor.poll_and_cache()
-
-    # Then: La gate par symbole reste due apres echec de commit
-    assert ingestor._should_purge_candles("btcusdc") is True
 
 
 # =====================================================================
@@ -380,22 +298,20 @@ def test_signal_executor_throttles_market_closed_logs_and_resets_on_open():
 
 
 @patch("backtest_engine.live.connection.get_redis_client", return_value=None)
-@patch("backtest_engine.live.utils.get_eurusd_rate", return_value=Decimal("1.10"))
 def test_signal_executor_skips_redundant_nav_writes_until_change_or_heartbeat(
-    _mock_rate, _mock_redis
+    _mock_redis
 ):
-    # Given: Un SignalExecutor sans positions ouvertes et soldes identiques (marche ferme / idle)
+    # Given: Un SignalExecutor sans positions ouvertes et solde T212 identique (marche ferme / idle)
     fake_now = [1000.0]
     executor = SignalExecutor()
     executor._nav_heartbeat_gate = PeriodicGate(executor._NAV_HEARTBEAT_INTERVAL_SECONDS, clock=lambda: fake_now[0])
     executor._fetch_t212_summary = MagicMock(return_value=None)
-    executor._fetch_bybit_summary = MagicMock(return_value=Decimal("0"))
 
-    def _run_nav(t212_cash: str = "100000", bybit_cash: str = "100000"):
+    def _run_nav(t212_cash: str = "100000"):
         conn = MagicMock()
         cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = (Decimal(t212_cash),)
         cur.fetchall.side_effect = [
-            [("trading212", Decimal(t212_cash), Decimal("0")), ("bybit", Decimal(bybit_cash), Decimal("0"))],
             [],  # aucune position ouverte
         ]
         executor.update_portfolio_nav(conn)
@@ -411,28 +327,28 @@ def test_signal_executor_skips_redundant_nav_writes_until_change_or_heartbeat(
     nav_updates_2, conn2 = _run_nav()
 
     # Then: Seul le 1er appel execute UPDATE paper_portfolio_balance SET total_nav
-    assert len(nav_updates_1) == 2
+    assert len(nav_updates_1) == 1
     assert conn1.commit.call_count == 1
     assert len(nav_updates_2) == 0
     assert conn2.commit.call_count == 1
 
-    # When (appel 3 a +300s exact -> heartbeat atteint malgre soldes inchanges)
+    # When (appel 3 a +300s exact -> heartbeat atteint malgre solde inchange)
     fake_now[0] = 1300.0
     nav_updates_3, conn3 = _run_nav()
-    assert len(nav_updates_3) == 2
+    assert len(nav_updates_3) == 1
     assert conn3.commit.call_count == 1
 
     # When (appel 4 immediat avec changement de NAV)
     fake_now[0] = 1305.0
     nav_updates_4, conn4 = _run_nav(t212_cash="99500")
-    assert len(nav_updates_4) == 2
+    assert len(nav_updates_4) == 1
     assert conn4.commit.call_count == 1
 
 
 def test_signal_executor_nav_persist_error_preserves_previous_snapshot():
     # Given: Un snapshot precedent connu et une erreur DB lors de cur.execute
     executor = SignalExecutor()
-    previous_snapshot = (Decimal("1000.00"), Decimal("500.00"))
+    previous_snapshot = Decimal("1000.00")
     executor._last_nav_snapshot = previous_snapshot
     executor._nav_heartbeat_gate.record()
 
@@ -446,7 +362,6 @@ def test_signal_executor_nav_persist_error_preserves_previous_snapshot():
             mock_cur,
             mock_conn,
             Decimal("1200.00"),
-            Decimal("500.00"),
             force_write=False,
         )
 

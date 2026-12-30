@@ -5,71 +5,12 @@ from decimal import Decimal
 from unittest.mock import patch, MagicMock
 
 from backtest_engine.live.controls import PreTradeController, PreTradeControlError
-from backtest_engine.live.bybit.config import BybitConfig
 from backtest_engine.live.trading212.config import Trading212Config
 
 
 # ---------------------------------------------------------
 # 1. API Key Hash Validation and Failsafes Tests
 # ---------------------------------------------------------
-
-def test_bybit_config_failsafe_live_no_expected_hash():
-    """
-    Given a BybitConfig configured for 'live' environment
-    When it is validated but the expected live key hash environment variable is missing
-    Then it should raise a ValueError (fail-fast)
-    """
-    with patch.dict(os.environ, {
-        "BYBIT_ENV": "live",
-        "BYBIT_LIVE_API_KEY": "somekey",
-        "BYBIT_LIVE_API_SECRET": "somesecret",
-        "EXPECTED_BYBIT_LIVE_KEY_HASH": "" # Empty
-    }, clear=True):
-        config = BybitConfig(dotenv_path="/nonexistent")
-        with pytest.raises(ValueError) as excinfo:
-            config.validate()
-        assert "EXPECTED_BYBIT_LIVE_KEY_HASH is not set" in str(excinfo.value)
-
-
-def test_bybit_config_failsafe_live_hash_mismatch():
-    """
-    Given a BybitConfig configured for 'live' environment
-    When validated and the key hash does not match the expected live key hash
-    Then it should raise a ValueError
-    """
-    key = "somelivekey"
-    correct_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
-
-    with patch.dict(os.environ, {
-        "BYBIT_ENV": "live",
-        "BYBIT_LIVE_API_KEY": key,
-        "BYBIT_LIVE_API_SECRET": "somesecret",
-        "EXPECTED_BYBIT_LIVE_KEY_HASH": correct_hash + "diff" # incorrect hash
-    }, clear=True):
-        config = BybitConfig(dotenv_path="/nonexistent")
-        with pytest.raises(ValueError) as excinfo:
-            config.validate()
-        assert "does not match EXPECTED_BYBIT_LIVE_KEY_HASH" in str(excinfo.value)
-
-
-def test_bybit_config_failsafe_live_success():
-    """
-    Given a BybitConfig configured for 'live' environment
-    When validated and the key hash matches the expected live key hash
-    Then it should pass validation without raising errors
-    """
-    key = "somelivekey"
-    correct_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
-
-    with patch.dict(os.environ, {
-        "BYBIT_ENV": "live",
-        "BYBIT_LIVE_API_KEY": key,
-        "BYBIT_LIVE_API_SECRET": "somesecret",
-        "EXPECTED_BYBIT_LIVE_KEY_HASH": correct_hash
-    }, clear=True):
-        config = BybitConfig(dotenv_path="/nonexistent")
-        config.validate() # Should not raise any error
-
 
 def test_t212_config_failsafe_live_no_expected_hash():
     """

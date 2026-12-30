@@ -98,11 +98,10 @@ def test_sqlite_encryption_and_sqlcipher_handling(tmp_path):
 
 def test_environment_failsafe():
     """
-    Given BybitConfig and Trading212Config
+    Given Trading212Config
     When a key belongs to another environment (live key in demo env, or vice versa)
     Then validate() must raise a ValueError immediately (Fail-Fast).
     """
-    from backtest_engine.live.bybit.config import BybitConfig
     from backtest_engine.live.trading212.config import Trading212Config
     import hashlib
 
@@ -112,36 +111,7 @@ def test_environment_failsafe():
     live_hash = hashlib.sha256(live_key.encode("utf-8")).hexdigest()
     demo_hash = hashlib.sha256(demo_key.encode("utf-8")).hexdigest()
 
-    # 1. Bybit Failsafe Checks
-    with patch.dict(os.environ, {
-        "BYBIT_API_KEY": demo_key,
-        "BYBIT_API_SECRET": "secret",
-        "BYBIT_ENV": "live",
-        "EXPECTED_BYBIT_DEMO_KEY_HASH": demo_hash,
-        "EXPECTED_BYBIT_LIVE_KEY_HASH": live_hash,
-        "BYBIT_LIVE_API_KEY": "",
-        "BYBIT_LIVE_API_SECRET": ""
-    }):
-        config = BybitConfig()
-        with pytest.raises(ValueError) as exc_info:
-            config.validate()
-        assert "Demo API key detected in Live environment" in str(exc_info.value)
-
-    with patch.dict(os.environ, {
-        "BYBIT_API_KEY": live_key,
-        "BYBIT_API_SECRET": "secret",
-        "BYBIT_ENV": "testnet",
-        "EXPECTED_BYBIT_DEMO_KEY_HASH": demo_hash,
-        "EXPECTED_BYBIT_LIVE_KEY_HASH": live_hash,
-        "BYBIT_DEMO_API_KEY": "",
-        "BYBIT_DEMO_API_SECRET": ""
-    }):
-        config = BybitConfig()
-        with pytest.raises(ValueError) as exc_info:
-            config.validate()
-        assert "Live API key detected in Demo/Testnet environment" in str(exc_info.value)
-
-    # 2. Trading 212 Failsafe Checks
+    # Trading 212 Failsafe Checks
     with patch.dict(os.environ, {
         "T212_API_KEY_ID": "key_id",
         "T212_API_SECRET": demo_key,

@@ -72,13 +72,13 @@ Explicitly state your intent during pulls:
 ### 2.2 Standards Python (Backtest Engine & Scripts)
 - **Typage Statique**: Annotations de type Python (`typing`) obligatoires partout.
 - **Précision Financière (CRITIQUE)**: 
-  - **Live & Paper Trading**: Utilisation exclusive de `decimal.Decimal` pour la logique financière, les calculs de PnL, frais et soldes. Commission Bybit Spot fixée à 0.1000%, Trading 212 à 0.0000%.
+  - **Live & Paper Trading**: Utilisation exclusive de `decimal.Decimal` pour la logique financière, les calculs de PnL, frais et soldes. Commission Trading 212 fixée à 0.0000%.
   - **Backtest Vectorisé (Pandas/Numpy)**: Utilisation de `float` (ex: `np.float64`) obligatoire pour la performance de calcul.
 - **PEP 8 & Docstrings**: Respect strict du style PEP 8. Documentez l'objectif, les arguments et retours des fonctions complexes.
 - **Audit & Logging**: Logs structurés (format JSON) requis pour le routage d'ordres (`timestamp_utc`, `order_id`, `symbole`, `quantité`, `prix`, `statut`). Les URLs contenant des identifiants (ex: basic auth Redis Upstash) doivent impérativement masquer les credentials (journaliser uniquement le host/port). Tous les `print()` doivent être remplacés par un logger structuré.
-- **Secrets & Conf**: Secrets masqués via variables d'environnement. Mode public-only pour l'ingestion Bybit/MarketFlow sur Render (sans clé, warning au démarrage, init réussie). Les appels signés Bybit/T212 dans le Paper Trader doivent s'exécuter conditionnellement (lever `ValueError` contrôlée avec message explicite si les clés sont absentes pour éviter les 401/403).
-- **Failsafe de clés d'API (CRITIQUE)**: Validation stricte des hashes SHA256 des clés Bybit et Trading 212 (`EXPECTED_BYBIT_LIVE_KEY_HASH`, `EXPECTED_BYBIT_DEMO_KEY_HASH`) lors de l'initialisation pour interdire formellement l'utilisation d'une clé de démo en production ou d'une clé de production en démo/testnet (Fail-Fast au démarrage).
-- **Timeouts Réseau Centralisés**: Timeout explicite obligatoire sur chaque appel HTTP (Bybit, Trading 212, warm-ups). Constante globale `NETWORK_TIMEOUT_DEFAULT = 10` dans `utils.py`. Maximum standard de 10s.
+- **Secrets & Conf**: Secrets masqués via variables d'environnement. Les appels signés Trading 212 dans le Paper Trader doivent s'exécuter conditionnellement (lever `ValueError` contrôlée avec message explicite si les clés sont absentes pour éviter les 401/403).
+- **Failsafe de clés d'API (CRITIQUE)**: Validation stricte des hashes SHA256 des clés Trading 212 (`EXPECTED_T212_LIVE_KEY_HASH`, `EXPECTED_T212_DEMO_KEY_HASH`) lors de l'initialisation pour interdire formellement l'utilisation d'une clé de démo en production ou d'une clé de production en démo/testnet (Fail-Fast au démarrage).
+- **Timeouts Réseau Centralisés**: Timeout explicite obligatoire sur chaque appel HTTP (Trading 212, warm-ups). Constante globale `NETWORK_TIMEOUT_DEFAULT = 10` dans `utils.py`. Maximum standard de 10s.
 
 ### 2.3 Gestion des Erreurs et Robustesse
 - **Exceptions spécifiques**: Interdiction de capturer `Exception` de manière générique et silencieuse (`except Exception: pass`). Interceptez des exceptions typées. Ne laissez pas un `TypeError` ou une faute de programmation/desérialisation être masqué par un `except Exception` de transport réseau (principe Fail-Closed).
@@ -93,7 +93,7 @@ Explicitly state your intent during pulls:
   - **FastAPI (API)**: Utilisation exclusive d'un pool asynchrone `asyncpg` (`asyncpg.create_pool()`). Appels bloquants interdits. Les opérations I/O synchrones (ex: `psycopg2` keep-alive ou heartbeats) exécutées dans les coroutines `asyncio` doivent impérativement être enveloppées via `asyncio.to_thread()`.
   - **Workers Sync & Backtests**: Utilisation exclusive de `psycopg2` (synchrone/multithread).
 - **Anti-N+1 & Séquençage Redis**: Interrogation SQL en boucle interdite. Utilisez des requêtes groupées (`ticker = ANY($1)`) et des transactions en lot (`executemany`) pour la persistance (ex: NAV, panic close, candles). Le staging pipeline Redis (prix live) doit être exécuté STRICTEMENT APRÈS le commit de la transaction PostgreSQL pour éviter d'alimenter le cache avec des données non commitées.
-- **Bufferisation I/O & Accumulateur de Conversion**: Écritures fréquentes (ex: Optuna trials) tamponnées en mémoire et flushées par lots (ex: N=50). Tout SELL Bybit profitable doit verser son PnL net dans `AccumulatorBuffer` (`deposit()`) au sein de la même transaction PostgreSQL pour alimenter le pipeline de conversion USDC→EUR.
+- **Bufferisation I/O**: Écritures fréquentes (ex: Optuna trials) tamponnées en mémoire et flushées par lots (ex: N=50). Les écritures financières live/paper restent atomiques dans leur transaction PostgreSQL.
 
 ### 2.5 Concurrence et Thread-Safety
 - **États Partagés**: Mutation d'états concurrents (allocations, portefeuilles) protégée par verrous explicites (`Lock`, `asyncio.Lock`).
@@ -129,7 +129,7 @@ Explicitly state your intent during pulls:
 - **Redis Pub/Sub (Stabilisation)**: Les écoutes asynchrones Pub/Sub (ex: KillSwitchListener sur le canal URGENCY) doivent configurer un TCP keepalive au niveau OS socket (`socket_keepalive=True`) et un intervalle régulier de health check Redis (`health_check_interval=30`) pour contrer les déconnexions silencieuses du réseau.
 
 ### 2.9 Risk & Money Management (Garde-fous)
-- **Pre-Trade Checks**: Vérification synchrone obligatoire de la marge (simulateur de marge UTA pour Bybit, MMR check > 1.2x), de l'exposition max et des conflits d'ordres avant routage.
+- **Pre-Trade Checks**: Vérification synchrone obligatoire des limites volumétriques/notionnelles, de l'exposition max et des conflits d'ordres avant routage.
 - **Contrainte de Devise Unique (Trading 212)**: Afin de respecter la devise unique du compte Trading 212 (ex: Euro) et d'éviter les rejets de transaction, tous les actifs doivent être mappés vers des instruments libellés dans cette devise (ex: passage de Novartis CHF `NOVNs_EQ` à Novartis EUR `NOTd1_EQ` sur Xetra dans `map_tickers.py` et les fichiers de mapping).
 - **Circuit Breakers**: Arrêt global automatique ("Close-Only") en cas de Max Drawdown journalier atteint ou anomalie de requêtes/sec.
 

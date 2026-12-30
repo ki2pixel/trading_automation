@@ -13,7 +13,7 @@ Table de perspectives (partitionnement d'équivalence / valeurs limites, charte 
 | TC-B-04 | Liste vide | Limite - vide | KPIs à zéro, pas d'exception | Pas de division par zéro |
 | TC-B-05 | Courbe avec nouveau pic intermédiaire | Limite - pic relatif | Drawdown mesuré depuis le nouveau pic | Pas depuis le point initial |
 | TC-E-01 | SELL sans BUY | Erreur - donnée incohérente | Vente orpheline signalée | Fail-closed analytique |
-| TC-E-02 | Frais Bybit 0.10 % sur aller-retour 300 EUR | Erreur - modèle de frais | net = brut - 0.60 EUR | Comparabilité Phase 1 |
+| TC-E-02 | Taux explicite 0.10 % sur aller-retour 300 EUR | Erreur - modèle de frais | net = brut - 0.60 EUR | Modèle de frais paramétrable |
 | TC-E-03 | Courbe de capital décroissante | Limite - drawdown | Pic-à-creux exact en montant et % | Decimal |
 | TC-E-04 | Transactions non triées en entrée | Erreur - robustesse d'entrée | Appariement identique au tri chronologique | Déterminisme |
 | TC-E-05 | SELL de quantité nulle | Erreur - donnée corrompue | Anomalie signalée, aucune absorption silencieuse | Garde-fou analytique |
@@ -25,7 +25,6 @@ from decimal import Decimal
 import pytest
 
 from backtest_engine.live.paper_trading.reporting import (
-    BYBIT_FEE_RATE,
     T212_FEE_RATE,
     ClosedTrade,
     Transaction,
@@ -70,8 +69,8 @@ def test_nominal_round_trip_uses_decimal_and_exact_holding():
     transactions = [buy(), sell()]
 
     # When: appariement FIFO puis calcul des KPIs
-    result = pair_trades_fifo(transactions, fee_rate=BYBIT_FEE_RATE)
-    kpis = compute_kpis(result.trades, fee_rate=BYBIT_FEE_RATE)
+    result = pair_trades_fifo(transactions, fee_rate=T212_FEE_RATE)
+    kpis = compute_kpis(result.trades, fee_rate=T212_FEE_RATE)
 
     # Then: un trade clôturé, PnL brut exact, durée exacte, aucun orphelin
     expected_gross = (Decimal("8.174387") * Decimal("37.24")) - (Decimal("8.174387") * Decimal("36.70"))
@@ -100,7 +99,7 @@ def test_phase_2_volume_pairs_all_trades_without_orphan():
     transactions.append(sell(5239, qty="1.756646", price="168.71", asset="SAP"))
 
     # When: appariement FIFO complet
-    result = pair_trades_fifo(transactions, fee_rate=BYBIT_FEE_RATE)
+    result = pair_trades_fifo(transactions, fee_rate=T212_FEE_RATE)
 
     # Then: 45 trades clôturés, aucune vente orpheline, aucun lot résiduel
     assert len(result.trades) == 45
@@ -116,14 +115,14 @@ def test_realized_equity_curve_books_net_pnl_per_trade():
     transactions = [buy(0), sell(10), buy(20), sell(30, price="38.00", qty="8.174387")]
 
     # When: appariement puis construction de la courbe de capital
-    result = pair_trades_fifo(transactions, fee_rate=BYBIT_FEE_RATE)
-    curve = build_realized_equity_curve(result.trades, initial_capital=Decimal("300"), fee_rate=BYBIT_FEE_RATE)
+    result = pair_trades_fifo(transactions, fee_rate=T212_FEE_RATE)
+    curve = build_realized_equity_curve(result.trades, initial_capital=Decimal("300"), fee_rate=T212_FEE_RATE)
 
     # Then: un point d'origine plus un point par clôture, capital net des frais
     assert len(curve) == 3
     expected_equity = Decimal("300")
     for trade in sorted(result.trades, key=lambda t: t.exit_timestamp):
-        expected_equity += trade.gross_pnl - (trade.cost_basis + trade.proceeds) * BYBIT_FEE_RATE
+        expected_equity += trade.gross_pnl - (trade.cost_basis + trade.proceeds) * T212_FEE_RATE
     assert curve[-1][1] == expected_equity
     assert curve[0][1] == Decimal("300")
     assert curve[-1][0] == result.trades[-1].exit_timestamp
@@ -185,7 +184,7 @@ def test_zero_pnl_is_counted_as_loss():
 
 def test_empty_input_returns_zeroed_kpis():
     # Given: aucune transaction
-    result = pair_trades_fifo([], fee_rate=BYBIT_FEE_RATE)
+    result = pair_trades_fifo([], fee_rate=T212_FEE_RATE)
 
     # When: calcul des KPIs et de la courbe
     kpis = compute_kpis(result.trades)
@@ -207,7 +206,7 @@ def test_sell_without_buy_is_reported_as_orphan():
     transactions = [sell(10, qty="5", price="100")]
 
     # When: appariement FIFO
-    result = pair_trades_fifo(transactions, fee_rate=BYBIT_FEE_RATE)
+    result = pair_trades_fifo(transactions, fee_rate=T212_FEE_RATE)
 
     # Then: aucune exception, la vente est signalée orpheline
     assert result.trades == []
@@ -229,13 +228,14 @@ def test_zero_quantity_sell_is_surfaced_as_anomaly():
     assert result.open_lots[0].qty == Decimal("10")
 
 
-def test_fee_model_matches_bybit_stress_test():
-    # Given: un aller-retour de 300 EUR (entrée 300, sortie 300)
+def test_fee_model_uses_explicit_decimal_rate():
+    # Given: un aller-retour de 300 EUR (entrée 300, sortie 300) et un taux explicite 0.10 %
     transactions = [buy(0, qty="300", price="1"), sell(10, qty="300", price="1")]
+    fee_rate = Decimal("0.001")
 
-    # When: frais simulés Bybit 0.10 % appliqués aux deux jambes
-    result = pair_trades_fifo(transactions, fee_rate=BYBIT_FEE_RATE)
-    kpis = compute_kpis(result.trades, fee_rate=BYBIT_FEE_RATE)
+    # When: frais de 0.10 % appliqués aux deux jambes
+    result = pair_trades_fifo(transactions, fee_rate=fee_rate)
+    kpis = compute_kpis(result.trades, fee_rate=fee_rate)
 
     # Then: 0.60 EUR de frais et un PnL net négatif malgré un PnL brut nul
     assert kpis.gross_pnl == Decimal("0")
@@ -325,15 +325,16 @@ def test_grouping_and_holding_distribution():
 
 
 def test_round_trip_net_pnl_subtracts_legs_fees():
-    # Given: un aller-retour de 300 EUR avec le taux Bybit
+    # Given: un aller-retour de 300 EUR avec un taux explicite 0.10 %
     transactions = [buy(0, qty="300", price="1"), sell(10, qty="300", price="1.02")]
+    fee_rate = Decimal("0.001")
 
     # When: appariement avec frais
-    result = pair_trades_fifo(transactions, fee_rate=BYBIT_FEE_RATE)
+    result = pair_trades_fifo(transactions, fee_rate=fee_rate)
     trade = result.trades[0]
 
     # Then: net = brut - frais des deux jambes (0.10 % du turnover)
-    expected_fees = (Decimal("300") + Decimal("306")) * BYBIT_FEE_RATE
+    expected_fees = (Decimal("300") + Decimal("306")) * fee_rate
     assert trade.gross_pnl == Decimal("6.000000")
     assert trade.net_pnl == (Decimal("6") - expected_fees).quantize(MICRO)
 

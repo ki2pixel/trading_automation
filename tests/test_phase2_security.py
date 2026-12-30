@@ -91,9 +91,7 @@ async def test_kill_switch_trigger_persists_namespaced_state_and_cancels_orders(
     set_trading_suspended(False)
 
     mock_engine = MagicMock()
-    mock_bybit = MagicMock()
     mock_t212 = MagicMock()
-    mock_engine.bybit_client = mock_bybit
     mock_engine.t212_client = mock_t212
     mock_t212.get_pending_orders.return_value = [
         {"orderId": "order-123", "ticker": "AAPL"},
@@ -119,12 +117,6 @@ async def test_kill_switch_trigger_persists_namespaced_state_and_cancels_orders(
             "paper_trader:paper-test:kill_switch:confirmed",
             "true",
             ex=60,
-        )
-        mock_bybit._request.assert_called_with(
-            "POST",
-            "/v5/order/cancel-all",
-            json_data={"category": "spot"},
-            signed=True,
         )
         mock_t212.get_pending_orders.assert_called_once()
         mock_t212.cancel_order.assert_any_call("order-123")

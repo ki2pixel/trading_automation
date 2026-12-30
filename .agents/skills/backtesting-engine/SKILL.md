@@ -16,7 +16,7 @@ L'agent incarnant cette spécialisation est l'architecte du moteur de simulation
 - **Queue Pipelining (Optuna)**: L'utilisation de bases de données distantes, SQLite locales ou de `JournalFileStorage` sur le disque est interdite pour stocker et synchroniser les essais concurrents d'Optuna. Utiliser obligatoirement une architecture de file d'attente (Queues) en mémoire.
 - **Validation WFA & Métriques de Robustesse**: Soumettre systématiquement les stratégies d'optimisation hyperparamétrique à une validation Walk-Forward Analysis (WFA), PBO (Probability of Backtest Overfitting) et DSR (Deflated Sharpe Ratio via CSCV) sur les actifs de référence **NVO**, **NVS** et **AMS.MC** avant mise en production.
 - **Simulation Orientée Événements**: Pour les stratégies nécessitant une granularité intra-bougie, utiliser un moteur basé sur une file d'événements, tout en limitant l'utilisation aux cas indispensables en raison du coût de calcul élevé.
-- **Réalisme Financier (Commissions/Slippage)**: Toujours inclure un modèle de commission réaliste (Bybit Spot 0.1000%, Trading 212 0.0000%) et de slippage.
+- **Réalisme Financier (Commissions/Slippage)**: Toujours inclure un modèle de commission réaliste (Trading 212 0.0000%, paramétrable) et de slippage.
 - **Thread-Safety**: Lors des optimisations en parallèle (Multiprocessing), s'assurer de l'isolation absolue de l'état du moteur de backtest.
 
 ## 3. Schémas de Référence (Patterns)

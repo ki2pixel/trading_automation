@@ -8,7 +8,6 @@ import numpy as np
 import pandas as pd
 
 from backtest_engine.live.paper_trading.signal_executor import SignalExecutor
-from backtest_engine.live.paper_trading.engine import get_eurusd_rate
 from backtest_engine.live.paper_trading.execution_guards import (
     _prev_close_cache,
     is_entry_blocked_by_atr_gate,
@@ -22,46 +21,6 @@ import backtest_engine.live.utils as utils
 def reset_kill_switch_global():
     from backtest_engine.live.kill_switch import set_trading_suspended
     set_trading_suspended(False)
-
-class TestGetEurUsdRate:
-    @pytest.fixture(autouse=True)
-    def reset_eurusd_cache(self):
-        # Reset global cache to avoid test pollution
-        utils._eurusd_cache_rate = None
-    @patch('backtest_engine.live.paper_trading.engine.logger')
-    def test_eurusd_rate_db_success(self, mock_logger):
-        mock_conn = MagicMock()
-        mock_cursor = mock_conn.cursor.return_value.__enter__.return_value
-        mock_cursor.fetchone.return_value = (Decimal("1.10"),)
-
-        rate = get_eurusd_rate(mock_conn)
-        assert rate == Decimal("1.10")
-        mock_cursor.execute.assert_called_once_with("SELECT price FROM live_prices WHERE ticker = 'eurusd'")
-
-    @patch('urllib.request.urlopen')
-    def test_eurusd_rate_api_fallback(self, mock_urlopen):
-        mock_conn = MagicMock()
-        mock_cursor = mock_conn.cursor.return_value.__enter__.return_value
-        mock_cursor.fetchone.side_effect = Exception("DB error")
-
-        mock_response = MagicMock()
-        mock_response.status = 200
-        mock_response.read.return_value = b'{"rates": {"USD": 1.09}}'
-        mock_urlopen.return_value.__enter__.return_value = mock_response
-
-        rate = get_eurusd_rate(mock_conn)
-        assert rate == Decimal("1.09")
-
-    @patch('urllib.request.urlopen')
-    def test_eurusd_rate_static_fallback(self, mock_urlopen):
-        mock_conn = MagicMock()
-        mock_cursor = mock_conn.cursor.return_value.__enter__.return_value
-        mock_cursor.fetchone.side_effect = Exception("DB error")
-        mock_urlopen.side_effect = Exception("Network error")
-
-        rate = get_eurusd_rate(mock_conn)
-        assert rate == Decimal("1.08")
-
 
 class TestSignalExecutor:
     def test_is_market_open_with_custom_func(self):
@@ -107,67 +66,53 @@ class TestSignalExecutor:
         assert "42.0" in entry[8]  # serialized details
 
     @patch('backtest_engine.live.connection.get_redis_client')
-    @patch('backtest_engine.live.utils.get_eurusd_rate')
-    def test_update_portfolio_nav_empty(self, mock_get_rate, mock_get_redis):
+    def test_update_portfolio_nav_empty(self, mock_get_redis):
         mock_conn = MagicMock()
         mock_cursor = mock_conn.cursor.return_value.__enter__.return_value
 
-        # Mock database portfolio balances (cash, secured)
-        mock_cursor.fetchall.side_effect = [
-            [("trading212", Decimal("100000"), Decimal("0")), ("bybit", Decimal("10000"), Decimal("1000"))], # balance row query
-            [] # position query
-        ]
-        mock_get_rate.return_value = Decimal("1.10")
+        # Mock database portfolio balance and empty positions
+        mock_cursor.fetchone.return_value = (Decimal("105000"),)
+        mock_cursor.fetchall.return_value = []
 
-        # Clients are active
+        # Client is active
         mock_t212 = MagicMock()
         mock_t212.get_account_summary.return_value = {
             "cash": {"availableToTrade": 105000.0},
             "totalValue": 105000.0
         }
 
-        mock_bybit = MagicMock()
-        mock_bybit.config.base_currency = "USDT"
-        mock_bybit.get_account_summary.return_value = {
-            "result": {"list": [{"coin": [{"coin": "USDT", "walletBalance": "12000.0"}]}]}
-        }
-
-        executor = SignalExecutor(t212_client=mock_t212, bybit_client=mock_bybit)
+        executor = SignalExecutor(t212_client=mock_t212)
         executor.update_portfolio_nav(mock_conn)
 
-        # check that cash balances were updated from APIs
+        # check that cash balance was updated from API
         update_calls = [
             call for call in mock_cursor.execute.call_args_list
             if "UPDATE paper_portfolio_balance SET paper_cash_balance" in call[0][0]
         ]
-        assert len(update_calls) == 2
-        # verify total_nav was updated:
-        # trading212 = 105000 (from API)
-        # bybit = 12000 (from API) + 1000 * 1.10 = 13100
+        assert len(update_calls) == 1
+        # verify total_nav was updated: trading212 = 105000 (from API)
         nav_calls = [
             call for call in mock_cursor.execute.call_args_list
             if "UPDATE paper_portfolio_balance SET total_nav" in call[0][0]
         ]
-        assert len(nav_calls) == 2
+        assert len(nav_calls) == 1
+        assert float(nav_calls[0][0][1][0]) == 105000.0
 
     @patch('backtest_engine.live.connection.get_redis_client')
-    @patch('backtest_engine.live.utils.get_eurusd_rate')
-    def test_update_portfolio_nav_with_positions(self, mock_get_rate, mock_get_redis):
+    def test_update_portfolio_nav_with_positions(self, mock_get_redis):
         mock_conn = MagicMock()
         mock_cursor = mock_conn.cursor.return_value.__enter__.return_value
 
         # Mock database query results
-        mock_cursor.fetchall.side_effect = [
-            [("trading212", Decimal("100000"), Decimal("0")), ("bybit", Decimal("10000"), Decimal("0"))], # balance query
-            [(1, "BTCUSDT", Decimal("0.5"), Decimal("30000"), Decimal("31000")), (2, "AAPL", Decimal("10"), Decimal("150"), Decimal("155"))] # positions query
+        mock_cursor.fetchone.return_value = (Decimal("100000"),)
+        mock_cursor.fetchall.return_value = [
+            (2, "AAPL", Decimal("10"), Decimal("150"), Decimal("155"))
         ]
-        mock_get_rate.return_value = Decimal("1.08")
 
         mock_redis = MagicMock()
         now_str = datetime.now(timezone.utc).isoformat()
         mock_redis.mget.return_value = [
-            json.dumps({"price": "32000.0", "timestamp": now_str}),
-            json.dumps({"price": "160.0", "timestamp": now_str})
+            json.dumps({"price": "160.0", "timestamp": now_str}),
         ]
         mock_get_redis.return_value = mock_redis
 
@@ -178,28 +123,23 @@ class TestSignalExecutor:
         executor.update_portfolio_nav(mock_conn)
 
         # Assert Redis mget was called with correct keys
-        mock_redis.mget.assert_called_once_with(["price:btcusdt", "price:aapl"])
+        mock_redis.mget.assert_called_once_with(["price:aapl"])
 
-        # Check executemany for positions updates:
-        # BTCUSDT: price=32000, pnl=(32000-30000)*0.5 = 1000
+        # Check executemany for position updates:
         # AAPL: price=160, pnl=(160-150)*10 = 100
         mock_cursor.executemany.assert_called_once()
         updates = mock_cursor.executemany.call_args[0][1]
-        assert len(updates) == 2
-        assert updates[0] == (Decimal("32000.0"), Decimal("1000.0"), 1)
-        assert updates[1] == (Decimal("160.0"), Decimal("100.0"), 2)
+        assert len(updates) == 1
+        assert updates[0] == (Decimal("160.0"), Decimal("100.0"), 2)
 
-        # Verify final total nav update calls
+        # Verify final total nav update
         # T212 NAV = 100000 (cash) + 160 * 10 = 101600
-        # Bybit NAV = 10000 (cash) + 32000 * 0.5 = 26000
         nav_calls = [
             call for call in mock_cursor.execute.call_args_list
             if "UPDATE paper_portfolio_balance SET total_nav = %s" in call[0][0]
         ]
-        assert len(nav_calls) == 2
-        # Assert values
+        assert len(nav_calls) == 1
         assert float(nav_calls[0][0][1][0]) == 101600.0
-        assert float(nav_calls[1][0][1][0]) == 26000.0
 
     @patch.dict('os.environ', {"T212_PAPER_ROUTING_ENABLED": "false"})
     @patch('backtest_engine.live.connection.get_redis_client', return_value=None)
@@ -212,7 +152,7 @@ class TestSignalExecutor:
         mock_cursor.fetchall.side_effect = [
             [(101, "hma_crossover", "AAPL", "5m", Decimal("0.10"), Decimal("100000"), Decimal("5000"), Decimal("10000"), Decimal("200"), None)], # config query
             [], # positions batch query (no active positions)
-            [("trading212", Decimal("100000"), Decimal("100000")), ("bybit", Decimal("100000"), Decimal("100000"))], # balances query
+            [("trading212", Decimal("100000"), Decimal("100000"))], # balances query
             [
                 (datetime.now(), 150.0, 151.0, 149.0, 150.5), # 1m candles
                 (datetime.now(), 150.5, 152.0, 150.0, 151.0),
@@ -333,7 +273,7 @@ class TestSignalExecutor:
         mock_cursor.fetchall.side_effect = [
             [(101, "hma_crossover", "AAPL", "5m", Decimal("0.10"), Decimal("100000"), Decimal("5000"), Decimal("10000"), Decimal("200"), {})], # config query (empty → min_bars_needed=2)
             [(401, "AAPL", "hma_crossover", Decimal("10.0"), Decimal("150.0"), "5m", None)], # positions batch (opened_at=None → MHP fail-open)
-            [("trading212", Decimal("100000"), Decimal("100000")), ("bybit", Decimal("100000"), Decimal("100000"))], # balances query
+            [("trading212", Decimal("100000"), Decimal("100000"))], # balances query
             [
                 (datetime.now(), 150.0, 151.0, 149.0, 150.5), # 1m candles
                 (datetime.now(), 150.5, 152.0, 150.0, 151.0),
@@ -426,7 +366,7 @@ class TestSignalExecutor:
         mock_cursor.fetchall.side_effect = [
             [(101, "hma_crossover", "AAPL", "5m", Decimal("0.10"), Decimal("100000"), Decimal("5000"), Decimal("10000"), Decimal("200"), {})],
             [(401, "AAPL", "hma_crossover", Decimal("10.0001"), Decimal("150.0"), "5m", None)], # positions batch query
-            [("trading212", Decimal("100000"), Decimal("100000")), ("bybit", Decimal("100000"), Decimal("100000"))], # balances query
+            [("trading212", Decimal("100000"), Decimal("100000"))], # balances query
             [
                 (datetime.now(), 150.0, 151.0, 149.0, 150.5), # 1m candles
                 (datetime.now(), 150.5, 152.0, 150.0, 151.0),
@@ -560,24 +500,6 @@ class TestWarmupAndCalendarLookback:
 
         # Then: no AVT-specific floor is added
         assert required == 50
-
-    def test_calendar_lookback_crypto_is_continuous(self):
-        # Given / When: a 24/7 market with 50 bars at 5 minutes
-        lookback = SignalExecutor()._compute_calendar_lookback_minutes(
-            5, 50, "btcusdt", {}
-        )
-
-        # Then: no session/week-end padding is added
-        assert lookback == (50 + 2) * 5
-
-    def test_calendar_lookback_crypto_flag_from_market_hours(self):
-        # Given / When: the crypto flag lives in market_hours
-        lookback = SignalExecutor()._compute_calendar_lookback_minutes(
-            60, 50, "XYZ", {"XYZ": {"exchange": "CRYPTO", "open": "00:00", "close": "23:59"}}
-        )
-
-        # Then: continuous formula is used
-        assert lookback == (50 + 2) * 60
 
     def test_calendar_lookback_xetra_gmab(self):
         # Given: Xetra 09:00-17:30 session, 50 bars at 60 minutes
@@ -740,43 +662,6 @@ class TestWarmupAndCalendarLookback:
         assert len(candle_calls) == 1
         assert candle_calls[0][0][1][1] == expected_minutes
         mock_registry_get.assert_not_called()
-
-    @patch.dict("os.environ", {"T212_PAPER_ROUTING_ENABLED": "false"})
-    @patch("backtest_engine.live.connection.get_redis_client", return_value=None)
-    def test_evaluate_keeps_crypto_weekend_lookback_bounded(self, mock_get_redis):
-        # Given: a single crypto config with no indicator parameters
-        mock_conn = MagicMock()
-        mock_cursor = mock_conn.cursor.return_value.__enter__.return_value
-        mock_cursor.fetchall.side_effect = [
-            [(
-                202,
-                "momentum_based_zigzag",
-                "btcusdt",
-                "5m",
-                Decimal("0.05"),
-                Decimal("1000"),
-                Decimal("300"),
-                Decimal("300"),
-                Decimal("400"),
-                None,
-            )],
-            [],
-            [],
-            [],
-        ]
-        executor = SignalExecutor(is_market_open_func=lambda asset: True)
-
-        # When: the evaluation cycle runs
-        executor.evaluate_and_execute_strategies(mock_conn)
-
-        # Then: the 2000-minute floor prevents loading unnecessary history
-        candle_calls = [
-            call for call in mock_cursor.execute.call_args_list
-            if "FROM live_candles_1m" in call[0][0]
-        ]
-        assert len(candle_calls) == 1
-        assert candle_calls[0][0][1][1] == 2000
-
 
 class TestRealStrategySignalExecutorE2E:
     """R-7 / R-8 end-to-end integration tests with unmocked resampling and StrategyRegistry.

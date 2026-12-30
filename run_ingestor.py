@@ -19,10 +19,6 @@ from backtest_engine.live.trading212.resolver import Trading212TickerResolver
 from backtest_engine.live.trading212.bootstrapper import Trading212Bootstrapper
 from backtest_engine.live.trading212.ingestor import Trading212PriceIngestor
 
-from backtest_engine.live.bybit.config import BybitConfig
-from backtest_engine.live.bybit.client import BybitClient
-from backtest_engine.live.bybit.ingestor import BybitPriceIngestor
-
 from backtest_engine.live.connection import get_db_connection, get_redis_client, run_postgres_keep_alive_task
 from backtest_engine.live.utils import build_safe_error_response, handle_http_or_internal_exception
 
@@ -34,10 +30,10 @@ _NO_STORE_PATHS = frozenset({"/health", "/keep-alive"})
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global background_tasks, t212_ingestor, bybit_ingestor
+    global background_tasks, t212_ingestor
     import asyncio
 
-    # 1. Initialize Trading 212 Client and Ingestor dynamically if not initialized (Uvicorn worker re-import)
+    # Initialize Trading 212 Client and Ingestor dynamically if not initialized (Uvicorn worker re-import)
     if t212_ingestor is None:
         t212_env = os.getenv("T212_INGESTOR_ENV", "demo").lower()
         t212_config = Trading212Config(env=t212_env)
@@ -50,18 +46,6 @@ async def lifespan(app: FastAPI):
             print(f"[Runner] Trading 212 not configured (env={t212_env}): {e}. Skipping.")
             t212_ingestor = None
 
-    # 2. Initialize Bybit Client and Ingestor dynamically if not initialized (Uvicorn worker re-import)
-    if bybit_ingestor is None:
-        bybit_config = BybitConfig()
-        try:
-            bybit_config.validate()
-            bybit_client = BybitClient(bybit_config)
-            bybit_ingestor = BybitPriceIngestor(bybit_client)
-            print("[Runner] Bybit client and ingestor initialized dynamically in lifespan.")
-        except Exception as e:
-            print(f"[Runner] Bybit not configured: {e}. Skipping.")
-            bybit_ingestor = None
-
     polling_interval = int(os.getenv("T212_POLLING_INTERVAL", "60"))
 
     if t212_ingestor is not None:
@@ -71,14 +55,6 @@ async def lifespan(app: FastAPI):
             )
         )
         print("[Runner] Started background async Trading 212 polling task.")
-
-    if bybit_ingestor is not None:
-        background_tasks.append(
-            asyncio.create_task(
-                bybit_ingestor.start_loop_async(interval_seconds=polling_interval)
-            )
-        )
-        print("[Runner] Started background async Bybit polling task.")
 
     # Start database keep-alive heartbeat task
     background_tasks.append(
@@ -92,8 +68,6 @@ async def lifespan(app: FastAPI):
 
     if t212_ingestor is not None:
         t212_ingestor._running = False
-    if bybit_ingestor is not None:
-        bybit_ingestor._running = False
 
     # Cancel all background tasks to ensure clean exit
     for task in background_tasks:
@@ -106,9 +80,8 @@ async def lifespan(app: FastAPI):
             pass
     print("[Runner] Stopped background async polling tasks.")
 
-app = FastAPI(title="Trading 212 & Bybit Price Ingestor API", lifespan=lifespan)
+app = FastAPI(title="Trading 212 Price Ingestor API", lifespan=lifespan)
 t212_ingestor = None
-bybit_ingestor = None
 background_tasks = []
 
 
@@ -204,16 +177,14 @@ def get_prices():
         except Exception as e:
             print(f"[Runner] Failed to fetch prices from PostgreSQL: {e}")
 
-    # 3. Fallback to local JSON caches
+    # 3. Fallback to local JSON cache
     prices = {}
     if t212_ingestor is not None:
         prices.update(t212_ingestor.read_cache())
-    if bybit_ingestor is not None:
-        prices.update(bybit_ingestor.read_cache())
     return prices
 
 def main():
-    global t212_ingestor, bybit_ingestor
+    global t212_ingestor
 
     # 1. Initialize Trading 212 Client and Ingestor
     t212_env = os.getenv("T212_INGESTOR_ENV", "demo").lower()
@@ -227,19 +198,8 @@ def main():
         print(f"[Runner] Trading 212 not configured (env={t212_env}): {e}. Skipping.")
         t212_ingestor = None
 
-    # 2. Initialize Bybit Client and Ingestor
-    bybit_config = BybitConfig()
-    try:
-        bybit_config.validate()
-        bybit_client = BybitClient(bybit_config)
-        bybit_ingestor = BybitPriceIngestor(bybit_client)
-        print("[Runner] Bybit client and ingestor initialized successfully.")
-    except Exception as e:
-        print(f"[Runner] Bybit not configured: {e}. Skipping.")
-        bybit_ingestor = None
-
-    if t212_ingestor is None and bybit_ingestor is None:
-        print("[Runner] ERROR: Neither Trading 212 nor Bybit are configured. Exiting.", file=sys.stderr)
+    if t212_ingestor is None:
+        print("[Runner] ERROR: Trading 212 is not configured. Exiting.", file=sys.stderr)
         sys.exit(1)
 
     # 3. Bootstrapping (optional for T212, executed asynchronously in background)
@@ -278,12 +238,7 @@ def main():
         print(f"[Runner] Starting ingestor in WORKER mode (async)...")
         import asyncio
         async def run_loops():
-            tasks = []
-            if t212_ingestor is not None:
-                tasks.append(t212_ingestor.start_loop_async(interval_seconds=polling_interval))
-            if bybit_ingestor is not None:
-                tasks.append(bybit_ingestor.start_loop_async(interval_seconds=polling_interval))
-            await asyncio.gather(*tasks)
+            await t212_ingestor.start_loop_async(interval_seconds=polling_interval)
         try:
             asyncio.run(run_loops())
         except KeyboardInterrupt:

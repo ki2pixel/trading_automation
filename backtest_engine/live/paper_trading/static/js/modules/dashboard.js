@@ -10,8 +10,6 @@ import {
 import { 
     formatCurrency, 
     formatPercent, 
-    formatUSDT, 
-    formatAmountForAsset,
     showToast, 
     showError, 
     setButtonLoading 
@@ -95,13 +93,6 @@ export const fetchPortfolio = async () => {
         document.getElementById('kpi-t212-nav').textContent = formatCurrency(t212.total_nav);
         document.getElementById('kpi-t212-cash').textContent = formatCurrency(t212.cash_balance);
         document.getElementById('kpi-t212-allocated').textContent = formatCurrency(t212.allocated_balance);
-        
-        // Crypto (Bybit)
-        const bybit = data.bybit || { total_nav: 0, cash_balance: 0, allocated_balance: 0, secured_balance: 0 };
-        document.getElementById('kpi-bybit-nav').textContent = formatUSDT(bybit.total_nav);
-        document.getElementById('kpi-bybit-cash').textContent = formatUSDT(bybit.cash_balance);
-        document.getElementById('kpi-bybit-allocated').textContent = formatUSDT(bybit.allocated_balance);
-        document.getElementById('kpi-bybit-secured').textContent = formatCurrency(bybit.secured_balance || 0);
     } catch (e) { console.error('Error rendering portfolio', e); }
 };
 
@@ -112,7 +103,6 @@ export const fetchPositions = async () => {
         if (!tbody) return;
         tbody.innerHTML = '';
         let totalT212Pnl = 0;
-        let totalBybitPnl = 0;
 
         if (data.length === 0) {
             const tr = document.createElement('tr');
@@ -125,13 +115,8 @@ export const fetchPositions = async () => {
             tbody.appendChild(tr);
         } else {
             data.forEach(pos => {
-                const isCrypto = pos.asset.toLowerCase().endsWith("usdt") || pos.asset.toLowerCase().endsWith("usdc");
-                if (isCrypto) {
-                    totalBybitPnl += pos.pnl;
-                } else {
-                    totalT212Pnl += pos.pnl;
-                }
-                const pnlStr = formatAmountForAsset(pos.asset, pos.pnl);
+                totalT212Pnl += pos.pnl;
+                const pnlStr = formatCurrency(pos.pnl);
                 const pnlClass = pos.pnl >= 0 ? 'positive' : 'negative';
                 
                 const tr = document.createElement('tr');
@@ -151,11 +136,11 @@ export const fetchPositions = async () => {
                 tr.appendChild(tdQty);
 
                 const tdEntry = document.createElement('td');
-                tdEntry.textContent = formatAmountForAsset(pos.asset, pos.entry_price);
+                tdEntry.textContent = formatCurrency(pos.entry_price);
                 tr.appendChild(tdEntry);
 
                 const tdCurrent = document.createElement('td');
-                tdCurrent.textContent = formatAmountForAsset(pos.asset, pos.current_price);
+                tdCurrent.textContent = formatCurrency(pos.current_price);
                 tr.appendChild(tdCurrent);
 
                 const tdPnl = document.createElement('td');
@@ -172,13 +157,6 @@ export const fetchPositions = async () => {
             totalT212Pnl = Math.round(totalT212Pnl * 100) / 100;
             t212PnlEl.textContent = formatCurrency(totalT212Pnl);
             t212PnlEl.className = 'kpi-value ' + (totalT212Pnl >= 0 ? 'positive' : 'negative');
-        }
-
-        const bybitPnlEl = document.getElementById('kpi-bybit-pnl');
-        if (bybitPnlEl) {
-            totalBybitPnl = Math.round(totalBybitPnl * 100) / 100;
-            bybitPnlEl.textContent = formatUSDT(totalBybitPnl);
-            bybitPnlEl.className = 'kpi-value ' + (totalBybitPnl >= 0 ? 'positive' : 'negative');
         }
     } catch (e) { console.error('Error rendering positions', e); }
 };
@@ -197,7 +175,7 @@ export const fetchHeartbeat = async () => {
             statusText.textContent = 'Engine Online';
         }
         
-        ['trading212', 'bybit'].forEach(source => {
+        ['trading212'].forEach(source => {
             const hbDot = document.getElementById(`hb-${source}`);
             if (hbDot) {
                 const status = data[source] ? data[source].status : 'offline';
@@ -239,7 +217,7 @@ export const fetchHeartbeat = async () => {
             statusIndicator.classList.add('offline');
             statusText.textContent = 'Engine Offline';
         }
-        ['trading212', 'bybit'].forEach(source => {
+        ['trading212'].forEach(source => {
             const hbDot = document.getElementById(`hb-${source}`);
             if (hbDot) hbDot.className = 'heartbeat-dot offline';
             const container = document.getElementById(`hb-${source}-container`);

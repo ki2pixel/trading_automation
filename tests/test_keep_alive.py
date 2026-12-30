@@ -222,12 +222,10 @@ def test_ingestor_global_exception_handler_masks_in_prod_and_shows_in_debug():
     # Given: Ingestor app with fallback ingestor raising an unhandled exception out of /prices
     client = TestClient(ingestor_app, raise_server_exceptions=False)
     orig_ingestor = run_ingestor.t212_ingestor
-    orig_bybit = run_ingestor.bybit_ingestor
     mock_ing = MagicMock()
 
     try:
         run_ingestor.t212_ingestor = mock_ing
-        run_ingestor.bybit_ingestor = None
         mock_ing.read_cache.side_effect = RuntimeError("postgres://secret:pass@host/db")
 
         with patch("run_ingestor.get_redis_client", return_value=None), \
@@ -258,7 +256,6 @@ def test_ingestor_global_exception_handler_masks_in_prod_and_shows_in_debug():
         uuid.UUID(debug_body["correlation_id"])
     finally:
         run_ingestor.t212_ingestor = orig_ingestor
-        run_ingestor.bybit_ingestor = orig_bybit
 
 
 def test_paper_trader_preserves_404_and_405():

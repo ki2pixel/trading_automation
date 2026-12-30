@@ -23,7 +23,6 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 ACTION_BUY = "BUY"
 ACTION_SELL = "SELL"
 
-BYBIT_FEE_RATE = Decimal("0.0010")
 T212_FEE_RATE = Decimal("0.0000")
 
 _PCT_QUANT = Decimal("0.0001")
@@ -146,7 +145,7 @@ class Drawdown:
 
 def pair_trades_fifo(
     transactions: Sequence[Transaction],
-    fee_rate: Decimal = BYBIT_FEE_RATE,
+    fee_rate: Decimal = T212_FEE_RATE,
 ) -> PairingResult:
     """Apparie les BUY/SELL en FIFO par ``(asset, strategy_name)``.
 
@@ -157,8 +156,7 @@ def pair_trades_fifo(
 
     Args:
         transactions: transactions brutes, dans n'importe quel ordre.
-        fee_rate: taux de commission appliqué aux deux jambes (0.0010 Bybit,
-            0.0000 Trading 212).
+        fee_rate: taux de commission appliqué aux deux jambes (0.0000 Trading 212).
 
     Returns:
         Les trades clôturés, les ventes orphelines et les lots restés ouverts.
@@ -232,14 +230,14 @@ def pair_trades_fifo(
 
 def compute_kpis(
     trades: Iterable[ClosedTrade],
-    fee_rate: Decimal = BYBIT_FEE_RATE,
+    fee_rate: Decimal = T212_FEE_RATE,
     initial_bucket: Decimal = Decimal("300"),
 ) -> Kpis:
     """Calcule les indicateurs de performance d'une séquence de trades clôturés.
 
     ``fee_rate`` est appliqué sur le turnover total (achat + vente) afin de
-    chiffrer le coût de transaction sur une base homogène (stress test Bybit
-    0.10 %), indépendamment du taux retenu lors de l'appariement.
+    chiffrer le coût de transaction sur une base homogène (0.00 % Trading 212),
+    indépendamment du taux retenu lors de l'appariement.
     """
     trade_list = list(trades)
     zero = Decimal("0")
@@ -298,7 +296,7 @@ def compute_kpis(
 def build_realized_equity_curve(
     trades: Sequence[ClosedTrade],
     initial_capital: Decimal = Decimal("300"),
-    fee_rate: Decimal = BYBIT_FEE_RATE,
+    fee_rate: Decimal = T212_FEE_RATE,
 ) -> List[Tuple[datetime, Decimal]]:
     """Courbe de capital réalisée : le PnL net est booké à chaque clôture."""
     if not trades:

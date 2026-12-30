@@ -13,7 +13,7 @@ import pandas as pd
 
 import psycopg2
 import requests
-from backtest_engine.live.utils import PeriodicGate, is_crypto_asset, is_market_open, trim_process_heap
+from backtest_engine.live.utils import PeriodicGate, is_market_open, trim_process_heap
 from backtest_engine.live.paper_trading.exceptions import PortfolioUpdateError
 from backtest_engine.live.paper_trading.execution_guards import (
     resolve_max_entry_price,
@@ -91,13 +91,11 @@ class SignalExecutor:
         self,
         engine: Any = None,
         t212_client: Any = None,
-        bybit_client: Any = None,
         market_hours: Optional[Dict[str, Any]] = None,
         is_market_open_func: Optional[Callable[[str], bool]] = None,
     ) -> None:
         self.engine: Any = engine
         self._t212_client: Any = t212_client
-        self._bybit_client: Any = bybit_client
         self.market_hours: Dict[str, Any] = market_hours or {}
         self._is_market_open_func: Optional[Callable[[str], bool]] = is_market_open_func
         self._last_eval_timestamps: Dict[int, Any] = {}
@@ -106,10 +104,9 @@ class SignalExecutor:
         self._eval_buffer: list[tuple] = []  # A-02: batch evaluation inserts
         # A-03: (strategy, asset_lower, tf, params_sig) -> (bar_ts, (long_entry, long_exit))
         self._strategy_result_cache: Dict[Tuple[str, str, str, str], Tuple[Any, Tuple[bool, bool]]] = {}
-        self._margin_simulator = None  # PT-18: cached UTAMarginSimulator
         self._market_closed_log_gate = PeriodicGate(self._MARKET_CLOSED_LOG_INTERVAL_SECONDS)
         self._nav_heartbeat_gate = PeriodicGate(self._NAV_HEARTBEAT_INTERVAL_SECONDS)
-        self._last_nav_snapshot: Optional[Tuple[Decimal, Decimal]] = None
+        self._last_nav_snapshot: Optional[Decimal] = None
 
     @property
     def t212_client(self) -> Any:
@@ -148,16 +145,6 @@ class SignalExecutor:
                 except Exception as e:
                     logger.warning(f"[PaperTrader] Failed to initialize Trading212Bootstrapper: {e}")
         return self._t212_bootstrapper
-
-    @property
-    def bybit_client(self) -> Any:
-        if self.engine:
-            return getattr(self.engine, "bybit_client", None)
-        return self._bybit_client
-
-    @bybit_client.setter
-    def bybit_client(self, value: Any) -> None:
-        self._bybit_client = value
 
     @staticmethod
     def _parse_timeframe_minutes(tf_str: str) -> int:
@@ -264,8 +251,8 @@ class SignalExecutor:
     ) -> int:
         """Convert a bar count into a calendar-minute lookback window.
 
-        Crypto trades 24/7. Equities only trade during their session, so the
-        naive ``min_bars * tf_minutes`` under-fetches history by the ratio of
+        Equities only trade during their session, so the naive
+        ``min_bars * tf_minutes`` under-fetches history by the ratio of
         calendar time to session time and ignores weekends.
         """
         if tf_minutes <= 0 or min_bars <= 0:
@@ -275,12 +262,6 @@ class SignalExecutor:
 
         hours_config = market_hours if market_hours is not None else self.market_hours
         config = self._lookup_market_hours_config(hours_config, asset)
-
-        if is_crypto_asset(asset) or (
-            config is not None
-            and (config.get("is_crypto") is True or config.get("exchange") == "CRYPTO")
-        ):
-            return (min_bars + 2) * tf_minutes
 
         session_minutes = self._session_minutes_from_config(config)
         trading_days_needed = math.ceil((min_bars * tf_minutes) / session_minutes)
@@ -404,31 +385,16 @@ class SignalExecutor:
             return Decimal(str(summary["totalValue"]))
         return None
 
-    def _fetch_bybit_summary(self) -> Decimal:
-        """Fetch Bybit account summary and return wallet balance (or Decimal('0') on failure)."""
-        if self.bybit_client is None or not self.bybit_client.config.api_key:
-            return Decimal("0")
-        base_coin = self.bybit_client.config.base_currency
-        summary = self.bybit_client.get_account_summary(coin=base_coin)
-        bybit_balance = Decimal("0")
-        for acc in summary.get("result", {}).get("list", []):
-            for coin_info in acc.get("coin", []):
-                if coin_info.get("coin") == base_coin:
-                    bybit_balance = Decimal(coin_info.get("walletBalance", "0"))
-                    break
-        return bybit_balance
-
     def _maybe_persist_nav_totals(
         self,
         cur: Any,
         conn: Any,
         t212_nav: Decimal,
-        bybit_nav: Decimal,
         *,
         force_write: bool,
     ) -> None:
         """Persist NAV totals only when values/positions changed or the 5m heartbeat is due."""
-        snapshot = (t212_nav, bybit_nav)
+        snapshot = t212_nav
         should_update = (
             force_write
             or self._last_nav_snapshot != snapshot
@@ -439,10 +405,6 @@ class SignalExecutor:
                 "UPDATE paper_portfolio_balance SET total_nav = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'trading212'",
                 (t212_nav,),
             )
-            cur.execute(
-                "UPDATE paper_portfolio_balance SET total_nav = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'bybit'",
-                (bybit_nav,),
-            )
         conn.commit()
         if should_update:
             self._last_nav_snapshot = snapshot
@@ -450,41 +412,22 @@ class SignalExecutor:
 
     def update_portfolio_nav(self, conn: Any) -> None:
         """
-        Update the total NAV of the portfolio based on current prices of positions
-        and the cash balance, split by ecosystem (trading212 vs bybit).
+        Update the total NAV of the Trading 212 portfolio based on current prices
+        of positions and the cash balance.
 
         Batched I/O: uses Redis mget() + SQL ANY() + executemany() to avoid N+1 queries.
-        Broker API calls (T212, Bybit) are executed in parallel via ThreadPoolExecutor.
         """
         from backtest_engine.live.connection import get_redis_client
         redis_client = get_redis_client()
         
         try:
-            # A-01: Fetch broker account summaries in parallel (ThreadPoolExecutor)
+            # Fetch broker account summary
             t212_balance: Optional[Decimal] = None
-            bybit_balance: Optional[Decimal] = None
-
-            t212_needed = self.t212_client is not None
-            bybit_needed = self.bybit_client is not None and self.bybit_client.config.api_key
-
-            if t212_needed or bybit_needed:
-                with ThreadPoolExecutor(max_workers=2) as executor:
-                    futures: dict = {}
-                    if t212_needed:
-                        futures[executor.submit(self._fetch_t212_summary)] = "t212"
-                    if bybit_needed:
-                        futures[executor.submit(self._fetch_bybit_summary)] = "bybit"
-
-                    for future in as_completed(futures):
-                        source = futures[future]
-                        try:
-                            result = future.result()
-                            if source == "t212":
-                                t212_balance = result
-                            else:
-                                bybit_balance = result
-                        except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as api_err:
-                            logger.warning("[PaperTrader] Failed to fetch account summary from %s API: %s", source.upper(), api_err)
+            if self.t212_client is not None:
+                try:
+                    t212_balance = self._fetch_t212_summary()
+                except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as api_err:
+                    logger.warning("[PaperTrader] Failed to fetch account summary from T212 API: %s", api_err)
 
             with conn.cursor() as cur:
                 cash_updated = False
@@ -496,41 +439,22 @@ class SignalExecutor:
                     )
                     cash_updated = True
 
-                # Apply Bybit balance if fetched
-                if bybit_balance is not None and bybit_balance > 0:
-                    cur.execute(
-                        "UPDATE paper_portfolio_balance SET paper_cash_balance = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'bybit'",
-                        (bybit_balance,)
-                    )
-                    cash_updated = True
-
-                # Fetch cash and secured balances for both ecosystems
-                cur.execute("SELECT source, paper_cash_balance, secured_balance FROM paper_portfolio_balance")
-                rows = cur.fetchall()
-                balances = {r[0]: Decimal(str(r[1])) for r in rows}
-                secured_balances = {r[0]: Decimal(str(r[2])) for r in rows}
-                
-                t212_nav = balances.get("trading212")
-                bybit_nav = balances.get("bybit")
-                if t212_nav is None or bybit_nav is None:
-                    raise PortfolioUpdateError("No balance row found in paper_portfolio_balance for one or both sources (trading212/bybit)")
-                bybit_secured = secured_balances.get("bybit", Decimal("0"))
+                # Fetch cash balance for the Trading 212 portfolio
+                cur.execute("SELECT paper_cash_balance FROM paper_portfolio_balance WHERE source = 'trading212'")
+                row = cur.fetchone()
+                t212_nav = Decimal(str(row[0])) if row is not None else None
+                if t212_nav is None:
+                    raise PortfolioUpdateError("No balance row found in paper_portfolio_balance for source trading212")
 
                 # Get open positions (single query)
                 cur.execute("SELECT id, asset, qty, entry_price, current_price FROM paper_positions")
                 positions = cur.fetchall()
-                
-                # Retrieve exchange rate to integrate secured_balance (in EUR) converted to USDC/USDT in Bybit total NAV
-                from backtest_engine.live.utils import get_eurusd_rate
-                eurusd_rate = get_eurusd_rate(conn)
-                bybit_nav += bybit_secured * eurusd_rate
 
                 if not positions:
                     self._maybe_persist_nav_totals(
                         cur,
                         conn,
                         t212_nav,
-                        bybit_nav,
                         force_write=cash_updated,
                     )
                     return
@@ -549,11 +473,7 @@ class SignalExecutor:
                 # Handle closed-market positions: use last known current_price (no DB query needed)
                 for pos_id, asset, qty, entry_price, current_price in closed_positions:
                     if current_price is not None:
-                        val = Decimal(str(current_price)) * qty
-                        if is_crypto_asset(asset):
-                            bybit_nav += val
-                        else:
-                            t212_nav += val
+                        t212_nav += Decimal(str(current_price)) * qty
 
                 # For open-market positions: batch Redis mget + batch SQL fallback
                 if open_positions:
@@ -618,10 +538,7 @@ class SignalExecutor:
                             # Fallback to last known position price (already fetched above)
                             val = Decimal(str(old_current_price)) * qty if old_current_price is not None else Decimal("0")
 
-                        if is_crypto_asset(asset):
-                            bybit_nav += val
-                        else:
-                            t212_nav += val
+                        t212_nav += val
 
                     # 5. Batch UPDATE positions (single executemany round-trip)
                     if position_updates:
@@ -636,7 +553,6 @@ class SignalExecutor:
                     cur,
                     conn,
                     t212_nav,
-                    bybit_nav,
                     force_write=cash_updated or bool(position_updates),
                 )
         except psycopg2.Error as e:
@@ -980,7 +896,6 @@ class SignalExecutor:
             self._market_closed_log_gate.reset((config_id, False))
             self._market_closed_log_gate.reset((config_id, True))
                 
-            source = 'bybit' if is_crypto_asset(asset) else 'trading212'
             asset_lower = asset.lower()
 
             # Reuse already-converted 1m DataFrame for this asset before checking raw rows
@@ -1158,7 +1073,7 @@ class SignalExecutor:
 
             df_1m, df_aggregated, last_closed_time = _config_precomputed[config_id]
             last_closed_bar = df_aggregated.loc[last_closed_time]
-            source = 'bybit' if is_crypto_asset(asset) else 'trading212'
+            source = 'trading212'
 
             # Retrieve parallel evaluation result
             parallel_result = _parallel_results.get(config_id)
@@ -1284,9 +1199,6 @@ class SignalExecutor:
                             logger.info("[PaperTrader] ATR gate fail-open for %s (insufficient data)", asset)
                         
                     # Calculate quantity to buy
-                    # Determine source depending on asset type
-                    source = 'bybit' if is_crypto_asset(asset) else 'trading212'
-                    
                     # First fetch total portfolio NAV and cash balance from loaded balances
                     balance_row = balances.get(source)
                     if not balance_row:
@@ -1346,24 +1258,22 @@ class SignalExecutor:
                         )
                         continue
                         
-                    fee_rate = Decimal("0.0010") if source == 'bybit' else Decimal("0.0")
+                    # Trading 212 commission is 0.0000% (AGENTS.md §2.2)
                     actual_cost = qty * current_price
-                    buy_fee = actual_cost * fee_rate
-                    total_buy_cost = actual_cost + buy_fee
-                    
+                    total_buy_cost = actual_cost
+
                     if total_buy_cost > cash_balance:
-                        # Safety adjust considering the fee
-                        qty = cash_balance / (current_price * (Decimal("1.0") + fee_rate))
+                        # Safety adjust to available cash
+                        qty = cash_balance / current_price
                         qty = round(qty, qty_precision)
                         actual_cost = qty * current_price
-                        buy_fee = actual_cost * fee_rate
-                        total_buy_cost = actual_cost + buy_fee
+                        total_buy_cost = actual_cost
                         if qty <= 0:
                             self.log_evaluation(
                                 strategy_name, asset, timeframe,
                                 price=current_price, signal_type='ENTRY',
                                 signal_triggered=True, status='REJECTED',
-                                fail_reason='Kelly size or cash availability results in zero qty after fee adjustment',
+                                fail_reason='Kelly size or cash availability results in zero qty after precision rounding',
                                 details={
                                     "cash_balance": float(cash_balance),
                                     "qty_precision": qty_precision
@@ -1404,7 +1314,7 @@ class SignalExecutor:
                     import os
                     import uuid
                     client_order_id = str(uuid.uuid4())
-                    if source == 'trading212' and os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true":
+                    if os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true":
                         if self.t212_client:
                             try:
                                 # Résoudre le ticker Trading 212
@@ -1450,7 +1360,7 @@ class SignalExecutor:
                             """, (asset, strategy_name, timeframe, qty, current_price, current_price))
                             new_pos_id = cur.fetchone()[0]
                             
-                            # 2. Deduct cash from correct source (deduct total cost with fee, but allocate only actual cost)
+                            # 2. Deduct cash and allocate the committed capital
                             cur.execute("""
                                 UPDATE paper_portfolio_balance 
                                 SET paper_cash_balance = paper_cash_balance - %s, 
@@ -1473,7 +1383,7 @@ class SignalExecutor:
                                 redis_client.delete(f"perf_metrics:{asset.lower()}")
                             except Exception as re_err:
                                 logger.warning(f"[PaperTrader] Failed to clear metrics cache for {asset} on BUY: {re_err}")
-                        logger.info(f"[PaperTrader] Executed virtual BUY for {asset} ({strategy_name}): {qty} units @ {current_price} € (Cost: {actual_cost} €, Fee: {buy_fee} €, Total: {total_buy_cost} €)")
+                        logger.info(f"[PaperTrader] Executed virtual BUY for {asset} ({strategy_name}): {qty} units @ {current_price} € (Cost: {actual_cost} €)")
                         
                         self.log_evaluation(
                             strategy_name, asset, timeframe, 
@@ -1654,7 +1564,7 @@ class SignalExecutor:
                     import os
                     import uuid
                     client_order_id = str(uuid.uuid4())
-                    if source == 'trading212' and os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true":
+                    if os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true":
                         if self.t212_client:
                             try:
                                 # Résoudre le ticker Trading 212
@@ -1727,15 +1637,12 @@ class SignalExecutor:
                             )
                             continue
 
+                    # Trading 212 commission is 0.0000% (AGENTS.md §2.2)
                     actual_revenue = qty * current_price
-                    fee_rate = Decimal("0.0010") if source == 'bybit' else Decimal("0.0")
-                    sell_fee = actual_revenue * fee_rate
-                    net_revenue = actual_revenue - sell_fee
-                    
-                    # Entry cost with fee was: (qty * entry_price) * (1 + fee_rate)
-                    total_entry_cost = (qty * entry_price) * (Decimal("1.0") + fee_rate)
+                    net_revenue = actual_revenue
+                    total_entry_cost = qty * entry_price
                     pnl = net_revenue - total_entry_cost
-                    
+
                     try:
                         with conn.cursor() as cur:
                             # Lock the balance row first
@@ -1749,33 +1656,14 @@ class SignalExecutor:
                                 conn.rollback()
                                 continue
                             
-                            # 2. Add cash back and remove allocated balance from correct source
-                            if pnl > 0 and source == 'bybit':
-                                from backtest_engine.live.utils import get_eurusd_rate
-                                eurusd_rate = get_eurusd_rate(conn)
-                                pnl_eur = pnl / eurusd_rate
-                                cur.execute("""
-                                    UPDATE paper_portfolio_balance 
-                                    SET paper_cash_balance = paper_cash_balance + %s,
-                                        secured_balance = secured_balance + %s,
-                                        allocated_balance = GREATEST(0, allocated_balance - %s),
-                                        last_updated = CURRENT_TIMESTAMP
-                                    WHERE source = %s
-                                """, (total_entry_cost, pnl_eur, qty * entry_price, source))
-                                # PT-07: Feed the conversion accumulator with realized profit
-                                from backtest_engine.live.bybit.conversion.accumulator import AccumulatorBuffer
-                                import os
-                                threshold = Decimal(os.getenv("BYBIT_CONVERSION_THRESHOLD_USDC", "100"))
-                                accumulator = AccumulatorBuffer(threshold=threshold)
-                                accumulator.deposit(conn, pnl, trade_ref=f"paper-sell-{pos_id}")
-                            else:
-                                cur.execute("""
-                                    UPDATE paper_portfolio_balance 
-                                    SET paper_cash_balance = paper_cash_balance + %s,
-                                        allocated_balance = GREATEST(0, allocated_balance - %s),
-                                        last_updated = CURRENT_TIMESTAMP
-                                    WHERE source = %s
-                                """, (net_revenue, qty * entry_price, source))
+                            # 2. Add cash back and remove allocated balance
+                            cur.execute("""
+                                UPDATE paper_portfolio_balance
+                                SET paper_cash_balance = paper_cash_balance + %s,
+                                    allocated_balance = GREATEST(0, allocated_balance - %s),
+                                    last_updated = CURRENT_TIMESTAMP
+                                WHERE source = %s
+                            """, (net_revenue, qty * entry_price, source))
                             
                             # 3. Log transaction (log net revenue received in total_value)
                             cur.execute("""
@@ -1791,10 +1679,10 @@ class SignalExecutor:
                                 redis_client.delete(f"perf_metrics:{asset.lower()}")
                             except Exception as re_err:
                                 logger.warning(f"[PaperTrader] Failed to clear metrics cache for {asset} on SELL: {re_err}")
-                        logger.info(f"[PaperTrader] Executed virtual SELL for {asset} ({strategy_name}) [Reason: {exit_reason}]: {qty} units @ {current_price} € (PnL: {pnl} €, Fee: {sell_fee} €, Net Revenue: {net_revenue} €)")
+                        logger.info(f"[PaperTrader] Executed virtual SELL for {asset} ({strategy_name}) [Reason: {exit_reason}]: {qty} units @ {current_price} € (PnL: {pnl} €, Net Revenue: {net_revenue} €)")
                         
                         # Auto-cicatrisation réactive instantanée si la micro-position a quand même disparu
-                        if source == 'trading212' and self.t212_bootstrapper:
+                        if self.t212_bootstrapper:
                             try:
                                 logger.info(f"[PaperTrader] Triggering reactive self-healing bootstrap for {asset} after EXIT.")
                                 self.t212_bootstrapper.bootstrap()
@@ -1898,38 +1786,3 @@ class SignalExecutor:
             t_cycle_end - t_cycle_start,
             len(configs),
         )
-
-    def run_conversion_pipeline(self, conn: Any) -> None:
-        """
-        Pipeline de conversion USDC → EUR via Bybit Spot.
-        Exécuté uniquement si BYBIT_CONVERSION_ENABLED=true.
-        """
-        try:
-            from backtest_engine.live.bybit.conversion.accumulator import AccumulatorBuffer
-            from backtest_engine.live.bybit.conversion.margin_simulator import UTAMarginSimulator
-            from backtest_engine.live.bybit.conversion.spot_router import SpotConversionRouter
-            from decimal import Decimal
-            import os
-
-            if not self.bybit_client or not self.bybit_client.config.api_key:
-                return
-
-            threshold_str = os.getenv("BYBIT_CONVERSION_THRESHOLD", "15.00")
-            threshold = Decimal(threshold_str)
-            dry_run = os.getenv("BYBIT_CONVERSION_DRY_RUN", "true").lower() == "true"
-
-            accumulator = AccumulatorBuffer(threshold=threshold)
-            # PT-18: Reuse cached margin simulator to preserve _conversion_locked TTL
-            if self._margin_simulator is None:
-                self._margin_simulator = UTAMarginSimulator(self.bybit_client)
-            margin_sim = self._margin_simulator
-            router = SpotConversionRouter(
-                self.bybit_client, accumulator, margin_sim, dry_run=dry_run
-            )
-
-            result = router.try_convert(conn)
-            if result:
-                logger.info(f"[PaperTrader] Conversion result: {result.status.value} "
-                            f"({result.qty_usdc} USDC)")
-        except Exception as e:
-            logger.exception("[PaperTrader] Conversion pipeline error")

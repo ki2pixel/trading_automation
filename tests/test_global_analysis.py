@@ -14,11 +14,11 @@ class TestGlobalAnalysis(unittest.TestCase):
             output_dir = "reports/local_optimizer"
             strategy = "hma_crossover"
 
-            # Setup folders for multiple symbols: BTCUSDT and ETHUSDT
+            # Setup folders for multiple symbols: AAPL and MSFT
             strategy_dir = repo_root / output_dir / strategy
 
-            btc_dir = strategy_dir / "BTCUSDT"
-            eth_dir = strategy_dir / "ETHUSDT"
+            btc_dir = strategy_dir / "AAPL"
+            eth_dir = strategy_dir / "MSFT"
 
             # BTC has 2 runs with different scores (10.0 and 25.0)
             btc_run1 = btc_dir / "T20240101_120000"
@@ -115,10 +115,10 @@ class TestGlobalAnalysis(unittest.TestCase):
             # Load Parquet using pandas and assert shape and sorted symbols
             df = pd.read_parquet(parquet_path)
             self.assertEqual(len(df), 2)
-            self.assertEqual(list(df["SYMBOL"]), ["BTCUSDT", "ETHUSDT"])
+            self.assertEqual(list(df["SYMBOL"]), ["AAPL", "MSFT"])
 
             # BTC should have picked btc_run2 (better score: 25.0 vs 10.0)
-            btc_row = df[df["SYMBOL"] == "BTCUSDT"].iloc[0]
+            btc_row = df[df["SYMBOL"] == "AAPL"].iloc[0]
             self.assertEqual(btc_row["TIMEFRAME"], 60)
             self.assertEqual(btc_row["BEST_SCORE"], 25.0)
             self.assertEqual(btc_row["BEST_FAST_LEN"], 4)
@@ -126,7 +126,7 @@ class TestGlobalAnalysis(unittest.TestCase):
             self.assertEqual(btc_row["CONF_FAST_LEN"], 0.9)
 
             # ETH should match eth_run1 values
-            eth_row = df[df["SYMBOL"] == "ETHUSDT"].iloc[0]
+            eth_row = df[df["SYMBOL"] == "MSFT"].iloc[0]
             self.assertEqual(eth_row["TIMEFRAME"], 240)
             self.assertEqual(eth_row["BEST_SCORE"], 5.0)
             self.assertEqual(eth_row["BEST_FAST_LEN"], 10)
@@ -139,8 +139,8 @@ class TestGlobalAnalysis(unittest.TestCase):
             html_content = html_path.read_text(encoding="utf-8")
 
             self.assertIn("<h1>Synthèse Globale Optimizer — hma_crossover</h1>", html_content)
-            self.assertIn("BTCUSDT", html_content)
-            self.assertIn("ETHUSDT", html_content)
+            self.assertIn("AAPL", html_content)
+            self.assertIn("MSFT", html_content)
             self.assertIn("SWEET_SPOT_FAST_LEN", html_content)
 
     def test_generate_global_analysis_missing_directory_raises(self) -> None:
@@ -154,7 +154,7 @@ class TestGlobalAnalysis(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo_root = Path(tmp).resolve()
             strategy_dir = repo_root / "reports/local_optimizer/hma_crossover"
-            btc_dir = strategy_dir / "BTCUSDT"
+            btc_dir = strategy_dir / "AAPL"
             btc_dir.mkdir(parents=True)
 
             # Create an empty directory with no T-prefixed runs
@@ -170,7 +170,7 @@ class TestGlobalAnalysis(unittest.TestCase):
             strategy = "hma_crossover"
             strategy_dir = repo_root / output_dir / strategy
 
-            btc_dir = strategy_dir / "BTCUSDT"
+            btc_dir = strategy_dir / "AAPL"
             btc_run1 = btc_dir / "T20240101_120000"
             btc_run2 = btc_dir / "T20240101_130000"
             btc_run1.mkdir(parents=True)
@@ -208,7 +208,7 @@ class TestGlobalAnalysis(unittest.TestCase):
 
             df = pd.read_parquet(strategy_dir / "global_summary.parquet")
             self.assertEqual(len(df), 1)
-            self.assertEqual(df.iloc[0]["SYMBOL"], "BTCUSDT")
+            self.assertEqual(df.iloc[0]["SYMBOL"], "AAPL")
             self.assertEqual(df.iloc[0]["BEST_SCORE"], 10.0)
 
 

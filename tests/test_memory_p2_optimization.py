@@ -11,9 +11,9 @@ Table de perspectives de test :
 
 | Case ID | Input / Precondition | Perspective (Equivalence / Boundary) | Expected Result | Notes |
 |---|---|---|---|---|
-| TC-N-01 | `lookback_by_asset` à fenêtre unique (`{"btcusdt": 2000, "ethusdt": 2000}`) | Équivalence – chemin uniforme | Requête `ticker = ANY(%s)` avec `(['btcusdt', 'ethusdt'], 2000)` | Rétrocompatibilité exacte |
-| TC-N-02 | `lookback_by_asset` multi-fenêtres (`{"ltcusdc": 2340, "dpwdeeur": 21600}`) | Équivalence – multi-fenêtres | Requête unique `WITH asset_windows AS ... unnest(%s::text[], %s::int[])` | Anti-N+1, économie lignes |
-| TC-N-03 | Cycle `SignalExecutor` sur crypto 45m + action Xetra 45m | Équivalence – intégration cycle | Envoie 1 requête `unnest` `[21600, 2340]` + `trim_process_heap()` après `gc.collect()` | Réduction SQL & RAM |
+| TC-N-01 | `lookback_by_asset` à fenêtre unique (`{"aapl": 2000, "msft": 2000}`) | Équivalence – chemin uniforme | Requête `ticker = ANY(%s)` avec `(['aapl', 'msft'], 2000)` | Rétrocompatibilité exacte |
+| TC-N-02 | `lookback_by_asset` multi-fenêtres (`{"aapl": 17280, "dpwdeeur": 21600}`) | Équivalence – multi-fenêtres | Requête unique `WITH asset_windows AS ... unnest(%s::text[], %s::int[])` | Anti-N+1, économie lignes |
+| TC-N-03 | Cycle `SignalExecutor` sur action Nasdaq 45m + action Xetra 45m | Équivalence – intégration cycle | Envoie 1 requête `unnest` `[17280, 21600]` + `trim_process_heap()` après `gc.collect()` | Réduction SQL & RAM |
 | TC-N-04 | Bougies `Decimal` naïves puis `timezone.utc` | Équivalence – conversion `float64` | DataFrame contigu `float64` index UTC nommé `timestamp_minute` | Zéro Block `object` |
 | TC-N-05 | `"15m"`, `"1h"`, `"1H"`, `"1d"`, `"30min"` | Équivalence – normalisation offset | `"15min"`, `"1h"`, `"1h"`, `"1d"`, `"30min"` sans `FutureWarning` | Compatibilité Pandas 3 |
 | TC-N-06 | `trim_process_heap()` (`malloc_trim` -> `1`/`0`) + `Dockerfile` | Équivalence – trim heap & env | Retourne `True`/`False` + `Dockerfile` contient `MALLOC_MMAP_THRESHOLD_=131072` | Restitution OS |
@@ -83,7 +83,6 @@ class _P2RecordingCursor:
             return []
         if self._mode == "balances":
             return [
-                ("bybit", Decimal("5000"), Decimal("5000")),
                 ("trading212", Decimal("5000"), Decimal("5000")),
             ]
         if self._mode == "candles":
@@ -130,7 +129,7 @@ class TestPerAssetCandleLookback:
 
     def test_single_distinct_window_uses_any_query_for_backward_compat(self) -> None:
         # Given: Deux actifs partageant la même fenêtre de 2000 minutes
-        lookbacks = {"ethusdt": 2000, "btcusdt": 2000}
+        lookbacks = {"msft": 2000, "aapl": 2000}
 
         # When: Construction de la requête SQL
         query, params = SignalExecutor._build_candle_fetch_query(lookbacks)
@@ -138,11 +137,11 @@ class TestPerAssetCandleLookback:
         # Then: Chemin uniforme ticker = ANY(%s) avec paramètres triés
         assert "WHERE ticker = ANY(%s)" in query
         assert "unnest" not in query
-        assert params == (["btcusdt", "ethusdt"], 2000)
+        assert params == (["aapl", "msft"], 2000)
 
     def test_multiple_distinct_windows_uses_batched_unnest_query(self) -> None:
-        # Given: Un actif crypto (2340 min) et une action Xetra (21600 min)
-        lookbacks = {"dpwdeeur": 21600, "ltcusdc": 2340}
+        # Given: Une action Nasdaq (17280 min) et une action Xetra (21600 min)
+        lookbacks = {"dpwdeeur": 21600, "aapl": 17280}
 
         # When: Construction de la requête SQL
         query, params = SignalExecutor._build_candle_fetch_query(lookbacks)
@@ -151,7 +150,7 @@ class TestPerAssetCandleLookback:
         assert "WITH asset_windows AS" in query
         assert "unnest(%s::text[], %s::int[])" in query
         assert "WHERE c.timestamp_minute >= w.cutoff_ts" in query
-        assert params == (["dpwdeeur", "ltcusdc"], [21600, 2340])
+        assert params == (["aapl", "dpwdeeur"], [17280, 21600])
 
     def test_empty_lookback_map_raises_value_error(self) -> None:
         # Given: Dictionnaire vide
@@ -163,7 +162,7 @@ class TestPerAssetCandleLookback:
     def test_eval_cycle_uses_per_asset_lookback_and_calls_heap_trim(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Given: Un actif crypto 45m (ltcusdc -> 2340m) et une action Xetra 45m AVT (dpwdeeur -> 21600m)
+        # Given: Une action Nasdaq 45m (aapl -> 17280m) et une action Xetra 45m AVT (dpwdeeur -> 21600m)
         monkeypatch.delenv(EVAL_WORKERS_ENV, raising=False)
         avt_params = {
             "length": 45,
@@ -176,12 +175,12 @@ class TestPerAssetCandleLookback:
             "use_vol": False,
         }
         configs = [
-            (1, "cybernetic_hilbert", "ltcusdc", "45m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {"hilbert_smooth_period": 12}),
+            (1, "cybernetic_hilbert", "aapl", "45m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {"hilbert_smooth_period": 12}),
             (2, "adaptive_volatility_trend", "dpwdeeur", "45m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, avt_params),
         ]
         base = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
         candle_rows = [
-            ("ltcusdc", base + timedelta(minutes=i), Decimal("80.0"), Decimal("81.0"), Decimal("79.0"), Decimal("80.5"))
+            ("aapl", base + timedelta(minutes=i), Decimal("180.0"), Decimal("181.0"), Decimal("179.0"), Decimal("180.5"))
             for i in range(2600)
         ] + [
             ("dpwdeeur", base + timedelta(minutes=i), Decimal("40.0"), Decimal("41.0"), Decimal("39.0"), Decimal("40.5"))
@@ -189,7 +188,10 @@ class TestPerAssetCandleLookback:
         ]
         conn = _P2RecordingConn(configs, candle_rows)
         executor = SignalExecutor(
-            market_hours={"dpwdeeur": {"exchange": "XETRA", "open": "09:00", "close": "17:30"}},
+            market_hours={
+                "aapl": {"exchange": "NASDAQ", "open": "09:30", "close": "16:00"},
+                "dpwdeeur": {"exchange": "XETRA", "open": "09:00", "close": "17:30"},
+            },
             is_market_open_func=lambda _: True,
         )
 
@@ -211,11 +213,11 @@ class TestPerAssetCandleLookback:
         ) as mock_trim:
             executor.evaluate_and_execute_strategies(conn)
 
-        # Then: Une seule requête unnest par actif [21600, 2340] et trim_process_heap appelé après gc.collect
+        # Then: Une seule requête unnest par actif [17280, 21600] et trim_process_heap appelé après gc.collect
         candle_queries = conn.candle_queries()
         assert len(candle_queries) == 1
         assert "unnest(%s::text[], %s::int[])" in candle_queries[0][0]
-        assert candle_queries[0][1] == (["dpwdeeur", "ltcusdc"], [21600, 2340])
+        assert candle_queries[0][1] == (["aapl", "dpwdeeur"], [17280, 21600])
         mock_gc.assert_called_once()
         mock_trim.assert_called_once()
 

@@ -4,6 +4,22 @@
 
 ## Tâches Terminées
 
+- [x] [2026-12-30 14:45:00] - **Retrait définitif Crypto/Bybit et bascule mono-Trading 212** :
+  - Suppression du code/connecteur Bybit, des tests/scripts/pipeline de conversion, des baselines et docs crypto ; `run_ingestor`, `engine.py`, `signal_executor.py`, `api.py`, `db_setup.py`, `reporting.py` et dashboard alignés Trading 212 uniquement (frais 0 %).
+  - Purge locale effectuée (161 Parquet, 84 dossiers optimizer crypto, `screening_report_crypto.md`) ; archives historiques déplacées sous `docs/audit/old/` ; `portfolio_deploiement_immediat.md` nettoyé.
+  - Script `scripts/purge_crypto_legacy_data.py` créé (dry-run, `--confirm`, `--force`, blockers, `schema_version=6`) et couvert par `tests/test_purge_crypto_legacy_data.py` (10 tests).
+  - Validation : `pytest tests --ignore=tests/test_db_setup.py` (853 passed, 1 skipped, 3 tests Playwright bloqués par l'absence de Chromium local) ; `py_compile` OK.
+  - À faire en prod : déployer le code T212-only, exécuter la purge DB `--confirm`, supprimer les variables Render `BYBIT_*`/`BYBIT_CONVERSION_*` et nettoyer le `.env` local.
+
+
+- [x] [2026-12-29 14:15:50] - **Résilience DB/API/frontend suite à la coupure TLS Render ↔ Aiven (commit `2c48b4d`)** :
+  - Diagnostic complet de la coupure `12:04:16` → `12:08:45 UTC` (`SSL SYSCALL EOF` + `start_tls TimeoutError`, pas de redémarrage PostgreSQL, trou T212 `12:01` et `12:05–12:09`, backfill Bybit `limit=5` klines) et du vidage des tableaux frontend (`api.js` sans check `res.ok`, `logs.js` effaçant `tbody` avant validation).
+  - Correctifs appliqués et poussés : `connection.py` (timeouts `asyncpg` + `connect_timeout`/`statement_timeout`/keepalives `psycopg2`), `utils.py` (`is_transient_db_error()` → HTTP `503`), `api.js` (`fetchJsonOk()`), `logs.js` (validation `Array.isArray(data)` + statuts `FAILED`/`BLOCKED_MHP`/`MARKET_CLOSED`), `tests/test_db_resilience.py`.
+  - Validation : `64 passed` (100 % des lignes/branches modifiées couvertes) + checks syntaxe/comportement Node ESM.
+- [x] [2026-12-24 10:30:24] - **Correctifs warmup T212, exemption PTC sur EXIT, logs JSON stdout & nettoyage Redis (commit `5a800c9`)** :
+  - Diagnostic de l'arrêt des exécutions T212 depuis le `18/12` (18 `FAILED` `"T212 client is uninitialized"` par race condition `_warmup_clients()`/`429` au déploiement du `19/12` + 1 `REJECTED` PTC sur `EXIT` `teniteur` à `10,1 %` NAV).
+  - Correctifs appliqués, poussés et vérifiés dans les logs Render (`09:29:17Z`, trades repris du `28/12` au `29/12`) : `engine.py`, `controls.py`, `run_paper_trader.py`, `tests/test_paper_trader_warmup_and_ptc.py` (`83 passed` + `46 passed` caplog).
+  - Suppression de la clé Redis héritée `trading:suspended` (`EXISTS=0`, clé prod `paper_trader:production:kill_switch:state` vérifiée `active`).
 - [x] [2026-12-19 21:31:09] - **Validation locale post-upgrade Ubuntu 22.04 → 24.04.5 LTS (`noble`), `.venv` Python 3.11.14 & correctifs `sqlcipher3`** :
   - Installation `sqlcipher` / `libsqlcipher-dev` (`4.5.6-1build2`), création de `.venv/` (`uv`, CPython `3.11.14`, 107 paquets) et installation de Playwright Chromium (`161.0.8219.4`).
   - Mise à jour de `requirements-base.txt` (`psutil>=7.0,<8`), `requirements-backtest.txt` (`pytest-asyncio>=1.0,<2`, `pytest-cov>=7.0,<8`, `httpx>=0.28,<1`), `AGENTS.md` et `.agents/rules/codingstandards.md` (règle `.venv/` + isolement des tests).
@@ -130,6 +146,7 @@
 
 ## Tâches Futures
 
+- [ ] Suivi post-déploiement commit `2c48b4d` : vérifier les logs Render d'init des pools (`timeout=10.0s`, `statement_timeout=30000ms`, `keepalives=30/10x3`), recharger en forcé le navigateur pour les JS, et surveiller la marge Aiven `max_connections=20` (`17/20` observées).
 - [ ] Suivi production : vérifier sur le compte T212 demo que le SELL NVO (NOVCd_EQ) passe sans 400 après déploiement du fix 1.00 (position résiduelle ≥ 1.00).
 
 ### [2026-07-15 14:50:00] - Validation finale de la Phase 3 (Audit)

@@ -33,7 +33,6 @@ def _make_engine(clock: _FakeClock | None = None) -> PaperTradingEngine:
     eng = PaperTradingEngine(db_url="postgresql://invalid/test")
     if clock is not None:
         eng._t212_retry_gate = PeriodicGate(CLIENT_RETRY_INTERVAL_SECONDS, clock=clock)
-        eng._bybit_retry_gate = PeriodicGate(CLIENT_RETRY_INTERVAL_SECONDS, clock=clock)
     return eng
 
 
@@ -45,15 +44,13 @@ def test_warmup_concurrent_calls_initialize_t212_once():
     """
     // Given: A fresh PaperTradingEngine with slow T212 get_pending_orders()
     // When:  Two threads call _warmup_clients() simultaneously (fast + eval loops)
-    // Then:  T212 and Bybit are initialized exactly once and t212_client stays active
+    // Then:  T212 is initialized exactly once and t212_client stays active
     """
     eng = _make_engine()
     barrier = threading.Barrier(2)
     t212_calls = 0
-    bybit_calls = 0
     calls_lock = threading.Lock()
     mock_t212 = MagicMock()
-    mock_bybit = MagicMock()
 
     def fake_get_pending_orders():
         time.sleep(0.05)
@@ -66,12 +63,6 @@ def test_warmup_concurrent_calls_initialize_t212_once():
         mock_t212.get_pending_orders.side_effect = fake_get_pending_orders
         return mock_t212
 
-    def fake_bybit_client(cfg):
-        nonlocal bybit_calls
-        with calls_lock:
-            bybit_calls += 1
-        return mock_bybit
-
     def worker():
         barrier.wait()
         eng._warmup_clients()
@@ -79,11 +70,8 @@ def test_warmup_concurrent_calls_initialize_t212_once():
     with (
         patch("backtest_engine.live.trading212.config.Trading212Config") as m_t212_cfg,
         patch("backtest_engine.live.trading212.client.Trading212Client", side_effect=fake_t212_client),
-        patch("backtest_engine.live.bybit.config.BybitConfig") as m_bybit_cfg,
-        patch("backtest_engine.live.bybit.client.BybitClient", side_effect=fake_bybit_client),
     ):
         m_t212_cfg.return_value.validate.return_value = None
-        m_bybit_cfg.return_value.validate.return_value = None
         t1 = threading.Thread(target=worker)
         t2 = threading.Thread(target=worker)
         t1.start()
@@ -92,21 +80,18 @@ def test_warmup_concurrent_calls_initialize_t212_once():
         t2.join(timeout=5)
 
     assert t212_calls == 1
-    assert bybit_calls == 1
     assert eng.t212_client is mock_t212
     assert eng.executor.t212_client is mock_t212
-    assert eng.bybit_client is mock_bybit
     assert eng._t212_warmed_up is True
-    assert eng._bybit_warmed_up is True
     assert eng._clients_warmed_up is True
     assert eng.t212_init_error is None
 
 
 def test_warmup_retries_only_t212_after_429_respecting_gate_boundaries():
     """
-    // Given: T212 fails with HTTP 429 on first warmup while Bybit succeeds
+    // Given: T212 fails with HTTP 429 on first warmup
     // When:  Warmup is called again at +59s (before gate) and at +60s (at gate)
-    // Then:  +59s does not retry T212; +60s retries only T212 and completes warmup
+    // Then:  +59s does not retry T212; +60s retries T212 and completes warmup
     """
     clock = _FakeClock()
     eng = _make_engine(clock)
@@ -115,38 +100,29 @@ def test_warmup_retries_only_t212_after_429_respecting_gate_boundaries():
         requests.exceptions.HTTPError("Temporary error 429"),
         [],
     ]
-    mock_bybit = MagicMock()
 
     with (
         patch("backtest_engine.live.trading212.config.Trading212Config") as m_t212_cfg,
         patch("backtest_engine.live.trading212.client.Trading212Client", return_value=mock_t212) as m_t212_cls,
-        patch("backtest_engine.live.bybit.config.BybitConfig") as m_bybit_cfg,
-        patch("backtest_engine.live.bybit.client.BybitClient", return_value=mock_bybit) as m_bybit_cls,
     ):
         m_t212_cfg.return_value.validate.return_value = None
-        m_bybit_cfg.return_value.validate.return_value = None
 
         eng._warmup_clients()
         assert eng.t212_client is None
         assert eng.t212_init_error == "Temporary error 429"
         assert eng._t212_warmed_up is False
-        assert eng.bybit_client is mock_bybit
-        assert eng._bybit_warmed_up is True
         assert eng._clients_warmed_up is False
         assert m_t212_cls.call_count == 1
-        assert m_bybit_cls.call_count == 1
 
         # Boundary -1s: throttled
         clock.advance(CLIENT_RETRY_INTERVAL_SECONDS - 1.0)
         eng._warmup_clients()
         assert m_t212_cls.call_count == 1
-        assert m_bybit_cls.call_count == 1
 
-        # Boundary 0s: retries ONLY T212
+        # Boundary 0s: retries T212
         clock.advance(1.0)
         eng._warmup_clients()
         assert m_t212_cls.call_count == 2
-        assert m_bybit_cls.call_count == 1
         assert eng.t212_client is mock_t212
         assert eng.executor.t212_client is mock_t212
         assert eng.t212_init_error is None
@@ -192,11 +168,8 @@ def test_warmup_concurrent_429_does_not_trigger_second_call():
     with (
         patch("backtest_engine.live.trading212.config.Trading212Config") as m_t212_cfg,
         patch("backtest_engine.live.trading212.client.Trading212Client", return_value=mock_t212) as m_t212_cls,
-        patch("backtest_engine.live.bybit.config.BybitConfig") as m_bybit_cfg,
-        patch("backtest_engine.live.bybit.client.BybitClient", return_value=MagicMock()),
     ):
         m_t212_cfg.return_value.validate.return_value = None
-        m_bybit_cfg.return_value.validate.return_value = None
         t1 = threading.Thread(target=worker)
         t2 = threading.Thread(target=worker)
         t1.start()
@@ -210,29 +183,23 @@ def test_warmup_concurrent_429_does_not_trigger_second_call():
     assert eng._clients_warmed_up is False
 
 
-def test_warmup_t212_value_error_isolates_bybit():
+def test_warmup_t212_value_error_records_error():
     """
-    // Given: Trading212Config.validate() raises ValueError while Bybit succeeds
+    // Given: Trading212Config.validate() raises ValueError
     // When:  _warmup_clients() runs
-    // Then:  T212 remains None with error recorded, Bybit succeeds, global flag stays False
+    // Then:  T212 remains None with error recorded and global flag stays False
     """
     eng = _make_engine(_FakeClock())
-    mock_bybit = MagicMock()
 
     with (
         patch("backtest_engine.live.trading212.config.Trading212Config") as m_t212_cfg,
-        patch("backtest_engine.live.bybit.config.BybitConfig") as m_bybit_cfg,
-        patch("backtest_engine.live.bybit.client.BybitClient", return_value=mock_bybit),
     ):
         m_t212_cfg.return_value.validate.side_effect = ValueError("Missing T212 credentials")
-        m_bybit_cfg.return_value.validate.return_value = None
         eng._warmup_clients()
 
     assert eng.t212_client is None
     assert eng.t212_init_error == "Missing T212 credentials"
     assert eng._t212_warmed_up is False
-    assert eng.bybit_client is mock_bybit
-    assert eng._bybit_warmed_up is True
     assert eng._clients_warmed_up is False
 
 
@@ -250,11 +217,8 @@ def test_warmup_t212_unexpected_error_never_exposes_client(caplog):
         caplog.at_level(logging.ERROR, logger="papertrader"),
         patch("backtest_engine.live.trading212.config.Trading212Config") as m_t212_cfg,
         patch("backtest_engine.live.trading212.client.Trading212Client", return_value=mock_t212),
-        patch("backtest_engine.live.bybit.config.BybitConfig") as m_bybit_cfg,
-        patch("backtest_engine.live.bybit.client.BybitClient", return_value=MagicMock()),
     ):
         m_t212_cfg.return_value.validate.return_value = None
-        m_bybit_cfg.return_value.validate.return_value = None
         eng._warmup_clients()
 
     assert eng.t212_client is None
@@ -265,74 +229,27 @@ def test_warmup_t212_unexpected_error_never_exposes_client(caplog):
     assert "Unexpected error initializing Trading 212 Client" in caplog.text
 
 
-def test_warmup_bybit_value_error_retries_only_bybit():
+def test_warmup_t212_request_exception_records_error():
     """
-    // Given: T212 succeeds while Bybit fails with ValueError on attempt 1
-    // When:  Warmup is retried after 60s when Bybit validation succeeds
-    // Then:  T212 stays active without re-init; only Bybit is retried and succeeds
-    """
-    clock = _FakeClock()
-    eng = _make_engine(clock)
-    mock_t212 = MagicMock()
-    mock_t212.get_pending_orders.return_value = []
-    mock_bybit = MagicMock()
-
-    with (
-        patch("backtest_engine.live.trading212.config.Trading212Config") as m_t212_cfg,
-        patch("backtest_engine.live.trading212.client.Trading212Client", return_value=mock_t212) as m_t212_cls,
-        patch("backtest_engine.live.bybit.config.BybitConfig") as m_bybit_cfg,
-        patch("backtest_engine.live.bybit.client.BybitClient", return_value=mock_bybit) as m_bybit_cls,
-    ):
-        m_t212_cfg.return_value.validate.return_value = None
-        m_bybit_cfg.return_value.validate.side_effect = [
-            ValueError("EXPECTED_BYBIT_DEMO_KEY_HASH missing"),
-            None,
-        ]
-
-        eng._warmup_clients()
-        assert eng.t212_client is mock_t212
-        assert eng._t212_warmed_up is True
-        assert eng.bybit_client is None
-        assert eng._bybit_warmed_up is False
-        assert eng.bybit_init_error == "EXPECTED_BYBIT_DEMO_KEY_HASH missing"
-        assert eng._clients_warmed_up is False
-
-        clock.advance(CLIENT_RETRY_INTERVAL_SECONDS)
-        eng._warmup_clients()
-        assert m_t212_cls.call_count == 1
-        assert m_bybit_cls.call_count == 1
-        assert eng.bybit_client is mock_bybit
-        assert eng._bybit_warmed_up is True
-        assert eng._clients_warmed_up is True
-        assert eng.bybit_init_error is None
-
-
-def test_warmup_bybit_request_exception_records_error():
-    """
-    // Given: Bybit initialization raises requests.exceptions.ConnectionError
+    // Given: T212 initialization raises requests.exceptions.ConnectionError
     // When:  _warmup_clients() runs
-    // Then:  bybit_client remains None and bybit_init_error records the transport error
+    // Then:  t212_client remains None and t212_init_error records the transport error
     """
     eng = _make_engine(_FakeClock())
-    mock_t212 = MagicMock()
-    mock_t212.get_pending_orders.return_value = []
 
     with (
         patch("backtest_engine.live.trading212.config.Trading212Config") as m_t212_cfg,
-        patch("backtest_engine.live.trading212.client.Trading212Client", return_value=mock_t212),
-        patch("backtest_engine.live.bybit.config.BybitConfig") as m_bybit_cfg,
         patch(
-            "backtest_engine.live.bybit.client.BybitClient",
-            side_effect=requests.exceptions.ConnectionError("Bybit unreachable"),
+            "backtest_engine.live.trading212.client.Trading212Client",
+            side_effect=requests.exceptions.ConnectionError("T212 unreachable"),
         ),
     ):
         m_t212_cfg.return_value.validate.return_value = None
-        m_bybit_cfg.return_value.validate.return_value = None
         eng._warmup_clients()
 
-    assert eng.bybit_client is None
-    assert eng.bybit_init_error == "Bybit unreachable"
-    assert eng._bybit_warmed_up is False
+    assert eng.t212_client is None
+    assert eng.t212_init_error == "T212 unreachable"
+    assert eng._t212_warmed_up is False
     assert eng._clients_warmed_up is False
 
 

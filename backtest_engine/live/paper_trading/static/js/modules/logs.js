@@ -4,7 +4,7 @@ import {
 } from '../api.js';
 
 import { 
-    formatAmountForAsset,
+    formatCurrency,
     showToast, 
     showError 
 } from '../ui.js';
@@ -94,11 +94,11 @@ export const fetchTransactions = async () => {
                 tr.appendChild(tdQty);
 
                 const tdPrice = document.createElement('td');
-                tdPrice.textContent = formatAmountForAsset(tx.asset, tx.price);
+                tdPrice.textContent = formatCurrency(tx.price);
                 tr.appendChild(tdPrice);
 
                 const tdTotal = document.createElement('td');
-                tdTotal.textContent = formatAmountForAsset(tx.asset, tx.total_value);
+                tdTotal.textContent = formatCurrency(tx.total_value);
                 tr.appendChild(tdTotal);
 
                 const tdExitReason = document.createElement('td');
@@ -223,7 +223,7 @@ export const fetchEvaluations = async () => {
                 tr.appendChild(tdStatus);
 
                 const tdPrice = document.createElement('td');
-                tdPrice.textContent = evalItem.price ? formatAmountForAsset(evalItem.asset, evalItem.price) : '-';
+                tdPrice.textContent = evalItem.price ? formatCurrency(evalItem.price) : '-';
                 tr.appendChild(tdPrice);
                 
                 const tdReason = document.createElement('td');

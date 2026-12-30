@@ -138,7 +138,7 @@ class TestPaperTradingEngine:
         def mock_fetchone():
             last_query = mock_cursor.execute.call_args[0][0]
             if "SELECT paper_cash_balance" in last_query:
-                return [4995.58]
+                return (Decimal("4872.03"),)
             if "SELECT current_price" in last_query:
                 return [150.0]
             if "INSERT INTO paper_positions" in last_query and "RETURNING id" in last_query:
@@ -149,8 +149,6 @@ class TestPaperTradingEngine:
             last_query = mock_cursor.execute.call_args[0][0]
             if "SELECT id, asset, qty, entry_price" in last_query:
                 return [(1, "AAPL", 10, 100.0, 150.0)]
-            if "FROM paper_portfolio_balance" in last_query:
-                return [("trading212", 4872.03, 0.0), ("bybit", 10000.0, 0.0)]
             if "SELECT ticker, price, updated_at FROM live_prices" in last_query:
                 return [("aapl", 150.0, None)]
             return []
@@ -180,7 +178,6 @@ class TestPaperTradingEngine:
             if "UPDATE paper_portfolio_balance SET paper_cash_balance" in call[0][0]
         ]
         assert len(update_calls) == 1
-        from decimal import Decimal
         assert update_calls[0][1] == (Decimal('4872.03'),)
 
         # 3. Total NAV should be updated in DB (paper_cash_balance 4872.03 + position value 10 * 150.0 = 6372.03)
@@ -188,9 +185,8 @@ class TestPaperTradingEngine:
             call[0] for call in mock_cursor.execute.call_args_list
             if "UPDATE paper_portfolio_balance SET total_nav" in call[0][0]
         ]
-        assert len(nav_update_calls) == 2
+        assert len(nav_update_calls) == 1
         assert nav_update_calls[0][1] == (Decimal('6372.03'),)
-        assert nav_update_calls[1][1] == (Decimal('10000.0'),)
 
     def test_update_portfolio_nav_fallback_local(self):
         # GIVEN: A database connection returning a local cash balance, and no Trading 212 Client (None)
@@ -207,7 +203,7 @@ class TestPaperTradingEngine:
         def mock_fetchone():
             last_query = mock_cursor.execute.call_args[0][0]
             if "SELECT paper_cash_balance" in last_query:
-                return [100000.00]
+                return (Decimal("100000.00"),)
             if "SELECT current_price" in last_query:
                 return [150.0]
             return None
@@ -216,8 +212,6 @@ class TestPaperTradingEngine:
             last_query = mock_cursor.execute.call_args[0][0]
             if "SELECT id, asset, qty, entry_price" in last_query:
                 return [(1, "AAPL", 10, 100.0, 150.0)]
-            if "FROM paper_portfolio_balance" in last_query:
-                return [("trading212", 100000.0, 0.0), ("bybit", 10000.0, 0.0)]
             if "SELECT ticker, price, updated_at FROM live_prices" in last_query:
                 return [("aapl", 150.0, None)]
             return []
@@ -246,9 +240,8 @@ class TestPaperTradingEngine:
             call[0] for call in mock_cursor.execute.call_args_list
             if "UPDATE paper_portfolio_balance SET total_nav" in call[0][0]
         ]
-        assert len(nav_update_calls) == 2
+        assert len(nav_update_calls) == 1
         assert nav_update_calls[0][1] == (Decimal('101500.0'),)
-        assert nav_update_calls[1][1] == (Decimal('10000.0'),)
 
     @patch('backtest_engine.live.connection.get_redis_client', return_value=None)
     @patch('backtest_engine.strategy_registry.StrategyRegistry.get')
@@ -489,201 +482,8 @@ class TestPaperTradingEngine:
         assert active_entries[0][2] is None  # last_error cleared
         assert active_entries[0][3] == 1     # config_id
 
-    @patch('backtest_engine.live.connection.get_redis_client', return_value=None)
-    @patch('backtest_engine.strategy_registry.StrategyRegistry.get')
-    def test_bybit_crypto_transaction_fees(self, mock_strat_registry_get, mock_get_redis_client):
-        # GIVEN: A crypto configuration for ltcusdt (Bybit)
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
-
-        from datetime import datetime, timezone
-        from decimal import Decimal
-        import pandas as pd
-
-        mock_candles = [
-            ("ltcusdt", datetime(2023, 10, 4, 12 + i // 60, i % 60, tzinfo=timezone.utc), 9.8, 10.5, 9.5, 10.2)
-            for i in range(120)
-        ]
-
-        def mock_fetchone():
-            last_query = mock_cursor.execute.call_args[0][0]
-            if "SELECT paper_cash_balance, total_nav FROM paper_portfolio_balance" in last_query:
-                return [10000.0, 10000.0]
-            if "SELECT price, updated_at FROM live_prices" in last_query:
-                return (Decimal("10.0"), datetime.now(timezone.utc))
-            if "INSERT INTO paper_positions" in last_query and "RETURNING id" in last_query:
-                return (1,)
-            return None
-
-        def mock_fetchall():
-            last_query = mock_cursor.execute.call_args[0][0]
-            if "SELECT id, strategy_name, asset, timeframe" in last_query:
-                return [(904, "cybernetic_hilbert", "ltcusdt", "45m", 0.1, 1000.0, 1000.0, 5000.0, 100.0, {})]
-            if "SELECT id, asset, strategy_name, qty, entry_price FROM paper_positions" in last_query:
-                return [] # No active positions (batched query)
-            if "SELECT source, paper_cash_balance, total_nav FROM paper_portfolio_balance" in last_query:
-                return [("bybit", 10000.0, 10000.0)]
-            if "live_candles_1m" in last_query:
-                return mock_candles
-            if "SELECT ticker, price, updated_at FROM live_prices" in last_query:
-                return [("ltcusdt", Decimal("10.0"), datetime.now(timezone.utc))]
-            return []
-
-        mock_cursor.fetchone = MagicMock(side_effect=mock_fetchone)
-        mock_cursor.fetchall = MagicMock(side_effect=mock_fetchall)
-
-        # Mock StrategyRegistry to trigger a BUY signal
-        mock_strat_info = MagicMock()
-        mock_strat_registry_get.return_value = mock_strat_info
-
-        df_1m = pd.DataFrame([(r[2], r[3], r[4], r[5]) for r in mock_candles], index=[r[1] for r in mock_candles], columns=["open", "high", "low", "close"])
-        df_1m.index.name = "timestamp_minute"  # already indexed by timestamp
-        df_aggregated = df_1m.resample("45min").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
-
-        last_closed_time = df_aggregated.index[-2]
-        result_bars = df_aggregated.copy()
-        result_bars["long_entry"] = False
-        result_bars["long_exit"] = False
-        result_bars.loc[last_closed_time, "long_entry"] = True # Buy signal
-
-        mock_run_result = MagicMock()
-        mock_run_result.bars = result_bars
-        mock_strat_info.run_function.return_value = mock_run_result
-        mock_strat_info.overrides_from_mapping_function.return_value = MagicMock()
-
-        engine = PaperTradingEngine(db_url="sqlite:///:memory:")
-        engine.is_market_open = MagicMock(return_value=True)
-
-        # WHEN: _evaluate_and_execute_strategies is executed
-        engine._evaluate_and_execute_strategies(mock_conn)
-
-        # THEN: The BUY cost should include the 0.1% Bybit fee
-        # 10% Kelly of 10k NAV = 1000 USDT allocated, at 10.2 USDT price -> 98.039216 units
-        # Rounded to 6 decimals (precision by default): 98.039216
-        # Cost = 98.039216 * 10.2 = 1000.0000032
-        # Fee = 1000.0000032 * 0.001 = 1.0000000032
-        # Total buy cost = 1001.0000032032
-        balance_update_calls = [
-            call for call in mock_cursor.execute.call_args_list
-            if "UPDATE paper_portfolio_balance" in call[0][0] and "paper_cash_balance = paper_cash_balance -" in call[0][0]
-        ]
-        assert len(balance_update_calls) == 1
-        total_cost_arg = balance_update_calls[0][0][1][0]
-        allocated_arg = balance_update_calls[0][0][1][1]
-        source_arg = balance_update_calls[0][0][1][2]
-
-        # Verify that total deducted cost is higher than allocated value by exactly 0.1%
-        assert source_arg == 'bybit'
-        assert abs(total_cost_arg - allocated_arg * Decimal('1.001')) < Decimal('0.00001')
-
-        # Verify transaction log records total cost including fee
-        tx_calls = [
-            call for call in mock_cursor.execute.call_args_list
-            if "INSERT INTO paper_transactions" in call[0][0] and "BUY" in call[0][0]
-        ]
-        assert len(tx_calls) == 1
-        tx_total_value = tx_calls[0][0][1][4]
-        assert tx_total_value == total_cost_arg
-
-
-    @patch('backtest_engine.live.utils.get_eurusd_rate')
-    @patch('backtest_engine.strategy_registry.StrategyRegistry.get')
-    @patch('backtest_engine.live.connection.get_redis_client', return_value=None)
-    def test_bybit_secured_profit_routing(self, mock_get_redis_client, mock_strat_registry_get, mock_get_eurusd_rate):
-        # GIVEN: A crypto position for ltcusdt (Bybit) with a profitable exit trigger
-        mock_conn = MagicMock()
-        mock_cursor = MagicMock()
-        mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
-
-        from datetime import datetime, timezone
-        from decimal import Decimal
-        import pandas as pd
-
-        mock_get_eurusd_rate.return_value = Decimal('1.10')
-        mock_get_redis_client.return_value = None
-
-        # Candles for historical reference
-        from datetime import timedelta
-        start_time = datetime(2023, 10, 4, 12, 0, tzinfo=timezone.utc)
-        mock_candles = [
-            ("ltcusdt", start_time + timedelta(minutes=i), Decimal("115"), Decimal("120"), Decimal("113"), Decimal("118"))
-            for i in range(2500)
-        ]
-
-        def mock_fetchone():
-            last_query = mock_cursor.execute.call_args[0][0]
-            if "DELETE FROM paper_positions WHERE id = %s RETURNING id" in last_query:
-                return (99,)
-            if "SELECT price, updated_at FROM live_prices" in last_query:
-                return (Decimal("120.0"), datetime.now(timezone.utc))
-            # PT-07: Mock accumulator deposit — COALESCE(SUM(amount)) query
-            if "conversion_accumulator" in last_query and "COALESCE(SUM(amount)" in last_query:
-                return (Decimal("200.0"),)
-            return None
-
-        def mock_fetchall():
-            last_query = mock_cursor.execute.call_args[0][0]
-            if "SELECT id, strategy_name, asset, timeframe" in last_query:
-                return [(904, "cybernetic_hilbert", "ltcusdt", "45m", 0.1, 1000.0, 1000.0, 5000.0, 100.0, {"enable_take_profit": True, "take_profit_pct": 5.0})]
-            if "SELECT id, asset, strategy_name, qty, entry_price, timeframe" in last_query and "paper_positions" in last_query:
-                return [(99, "ltcusdt", "cybernetic_hilbert", Decimal("10.0"), Decimal("100.0"), "45m", start_time)]
-            if "SELECT source, paper_cash_balance, total_nav FROM paper_portfolio_balance" in last_query:
-                return [("bybit", 15000.0, 15000.0)]
-            if "live_candles_1m" in last_query:
-                return mock_candles
-            if "SELECT ticker, price, updated_at FROM live_prices" in last_query:
-                return [("ltcusdt", Decimal("120.0"), datetime.now(timezone.utc))]
-            return []
-
-        mock_cursor.fetchone = MagicMock(side_effect=mock_fetchone)
-        mock_cursor.fetchall = MagicMock(side_effect=mock_fetchall)
-
-        # Mock StrategyRegistry to return a result
-        mock_strat_info = MagicMock()
-        mock_strat_registry_get.return_value = mock_strat_info
-
-        df_1m = pd.DataFrame([(r[2], r[3], r[4], r[5]) for r in mock_candles], index=[r[1] for r in mock_candles], columns=["open", "high", "low", "close"])
-        df_1m.index.name = "timestamp_minute"  # already indexed by timestamp
-        df_aggregated = df_1m.resample("45min").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
-
-        result_bars = df_aggregated.copy()
-        result_bars["long_entry"] = False
-        result_bars["long_exit"] = False
-
-        mock_run_result = MagicMock()
-        mock_run_result.bars = result_bars
-        mock_strat_info.run_function.return_value = mock_run_result
-        mock_strat_info.overrides_from_mapping_function.return_value = MagicMock()
-
-        engine = PaperTradingEngine(db_url="sqlite:///:memory:")
-        engine.is_market_open = MagicMock(return_value=True)
-
-        # WHEN: _evaluate_and_execute_strategies is executed
-        engine._evaluate_and_execute_strategies(mock_conn)
-
-        # THEN:
-        portfolio_update_calls = [
-            call for call in mock_cursor.execute.call_args_list
-            if "UPDATE paper_portfolio_balance" in call[0][0]
-        ]
-        assert len(portfolio_update_calls) == 1
-        query, params = portfolio_update_calls[0][0]
-        assert "secured_balance = secured_balance +" in query
-        assert "paper_cash_balance = paper_cash_balance +" in query
- 
-        cash_balance_added = params[0]
-        secured_balance_added = params[1]
-        allocated_balance_removed = params[2]
-        source_arg = params[3]
-
-        assert source_arg == 'bybit'
-        assert abs(cash_balance_added - Decimal('1001.0')) < Decimal('0.0001')
-        assert abs(secured_balance_added - Decimal('179.818181')) < Decimal('0.0001')
-        assert abs(allocated_balance_removed - Decimal('1000.0')) < Decimal('0.0001')
-
-    def test_reconcile_allocated_balances_multi_source(self):
-        # Given: Mock connection with T212 asset (AAPL) and Bybit asset (BTCUSDT)
+    def test_reconcile_allocated_balances_single_source(self):
+        # Given: Mock connection with T212 asset (AAPL)
         from backtest_engine.live.paper_trading.db_setup import reconcile_allocated_balances
 
         mock_conn = MagicMock()
@@ -691,14 +491,14 @@ class TestPaperTradingEngine:
         mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
 
         mock_cursor.fetchall.side_effect = [
-            [("trading212",), ("bybit",)],
-            [("AAPL", Decimal("10"), Decimal("120.0")), ("BTCUSDT", Decimal("0.5"), Decimal("4000.0"))]
+            [("trading212",)],
+            [("AAPL", Decimal("10"), Decimal("120.0"))]
         ]
 
         # When: reconcile_allocated_balances is called
         reconcile_allocated_balances(mock_conn)
 
-        # Then: FOR UPDATE lock query and UPDATE queries are executed with exact Decimal sums
+        # Then: FOR UPDATE lock query and UPDATE query are executed with exact Decimal sums
         lock_calls = [
             call for call in mock_cursor.execute.call_args_list
             if "FOR UPDATE" in call[0][0]
@@ -709,13 +509,12 @@ class TestPaperTradingEngine:
             call[0] for call in mock_cursor.execute.call_args_list
             if "UPDATE paper_portfolio_balance" in call[0][0]
         ]
-        assert len(update_calls) == 2
-        params_by_source = {c[1][1]: c[1][0] for c in update_calls}
-        assert params_by_source["trading212"] == Decimal("1200.0")
-        assert params_by_source["bybit"] == Decimal("2000.0")
+        assert len(update_calls) == 1
+        assert update_calls[0][1][0] == Decimal("1200.0")
+        assert update_calls[0][1][1] == "trading212"
 
     def test_reconcile_allocated_balances_empty_positions(self):
-        # Given: Database with sources but no open positions
+        # Given: Database with source but no open positions
         from backtest_engine.live.paper_trading.db_setup import reconcile_allocated_balances
 
         mock_conn = MagicMock()
@@ -723,21 +522,20 @@ class TestPaperTradingEngine:
         mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
 
         mock_cursor.fetchall.side_effect = [
-            [("trading212",), ("bybit",)],
+            [("trading212",)],
             []
         ]
 
         # When: reconcile_allocated_balances is executed
         reconcile_allocated_balances(mock_conn)
 
-        # Then: allocated_balance is reset to 0 for both sources
+        # Then: allocated_balance is reset to 0
         update_calls = [
             call[0] for call in mock_cursor.execute.call_args_list
             if "UPDATE paper_portfolio_balance" in call[0][0]
         ]
-        assert len(update_calls) == 2
-        for call in update_calls:
-            assert call[1][0] == Decimal("0")
+        assert len(update_calls) == 1
+        assert update_calls[0][1][0] == Decimal("0")
 
     def test_signal_executor_reconcile_allocated_balances(self):
         # Given: SignalExecutor instance and mock connection with positions
@@ -747,7 +545,7 @@ class TestPaperTradingEngine:
         mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
 
         mock_cursor.fetchall.side_effect = [
-            [("trading212",), ("bybit",)],
+            [("trading212",)],
             [("TSLA", Decimal("5"), Decimal("200.0"))]
         ]
 
@@ -759,10 +557,9 @@ class TestPaperTradingEngine:
             call[0] for call in mock_cursor.execute.call_args_list
             if "UPDATE paper_portfolio_balance" in call[0][0]
         ]
-        assert len(update_calls) == 2
-        params_by_source = {c[1][1]: c[1][0] for c in update_calls}
-        assert params_by_source["trading212"] == Decimal("1000.0")
-        assert params_by_source["bybit"] == Decimal("0")
+        assert len(update_calls) == 1
+        assert update_calls[0][1][0] == Decimal("1000.0")
+        assert update_calls[0][1][1] == "trading212"
 
 
 class TestEvalRetention:

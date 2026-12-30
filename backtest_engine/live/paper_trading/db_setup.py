@@ -8,8 +8,6 @@ try:
 except ImportError:
     pass
 
-from backtest_engine.live.utils import is_crypto_asset
-
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 SEED_CONFIGS = [
@@ -374,34 +372,6 @@ SEED_CONFIGS = [
             "smooth": 5,
             "signal_mode": "Close"
         }
-    },
-    {
-        "strategy": "cybernetic_hilbert",
-        "asset": "ltcusdc",
-        "timeframe": "45m",
-        "kelly_weight": 0.0054,
-        "indicator_params": {
-            "phase_mode_enabled": False,
-            "use_safety_stop": True,
-            "safety_max_bars_in_trade": 20,
-            "hilbert_smooth_period": 12,
-            "take_profit_net_percent": 20.0,
-            "stop_loss_net_percent": 1.0
-        }
-    },
-    {
-        "strategy": "cybernetic_hilbert",
-        "asset": "dotusdc",
-        "timeframe": "60m",
-        "kelly_weight": 0.0057,
-        "indicator_params": {
-            "phase_mode_enabled": False,
-            "use_safety_stop": True,
-            "safety_max_bars_in_trade": 50,
-            "hilbert_smooth_period": 6,
-            "take_profit_net_percent": 19.0,
-            "stop_loss_net_percent": 1.0
-        }
     }
 ]
 
@@ -411,8 +381,6 @@ def reconcile_allocated_balances(conn: Any) -> None:
     committed capital (qty * entry_price) for open positions in paper_positions.
     Uses FOR UPDATE transactional locking to prevent race conditions.
     """
-    from backtest_engine.live.utils import is_crypto_asset
-
     with conn.cursor() as cur:
         # Lock paper_portfolio_balance rows for update and fetch existing sources
         cur.execute("SELECT source FROM paper_portfolio_balance FOR UPDATE")
@@ -421,8 +389,6 @@ def reconcile_allocated_balances(conn: Any) -> None:
         allocated_sums = {r[0]: Decimal("0") for r in balance_rows}
         if "trading212" not in allocated_sums:
             allocated_sums["trading212"] = Decimal("0")
-        if "bybit" not in allocated_sums:
-            allocated_sums["bybit"] = Decimal("0")
 
         # Fetch open positions
         cur.execute("SELECT asset, qty, entry_price FROM paper_positions")
@@ -437,11 +403,7 @@ def reconcile_allocated_balances(conn: Any) -> None:
                 qty_dec = Decimal(str(qty))
                 entry_dec = Decimal(str(entry_price))
                 cost = qty_dec * entry_dec
-                source = 'bybit' if is_crypto_asset(asset) else 'trading212'
-                if source in allocated_sums:
-                    allocated_sums[source] += cost
-                else:
-                    allocated_sums[source] = cost
+                allocated_sums["trading212"] += cost
 
         for source, allocated_real in allocated_sums.items():
             cur.execute(
@@ -517,12 +479,6 @@ def init_db():
                 run_timeframe_backfill = not timeframe_column_exists and not v2_applied
                 run_timeframe_repair = timeframe_column_exists and not v2_applied
 
-                # NOTE: USDT→USDC migration is handled exclusively by the manual script
-                # scripts/migrate_usdt_to_usdc.py (with --confirm-purge, JSON export, and conflict journaling).
-                # No automatic data deletion at startup.
-
-
-
                 # 1. Create Portfolio Balance table
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS paper_portfolio_balance (
@@ -531,12 +487,11 @@ def init_db():
                         paper_cash_balance NUMERIC NOT NULL DEFAULT 100000 CHECK (paper_cash_balance >= 0),
                         allocated_balance NUMERIC NOT NULL DEFAULT 0,
                         total_nav NUMERIC NOT NULL DEFAULT 100000 CHECK (total_nav >= 0),
-                        secured_balance NUMERIC NOT NULL DEFAULT 0,
                         last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
                 
-                # Migrate paper_portfolio_balance to add source and secured_balance if they don't exist
+                # Migrate paper_portfolio_balance to add source if it doesn't exist
                 # Also rename cash_balance to paper_cash_balance if it exists
                 cur.execute("""
                     DO $$
@@ -551,7 +506,6 @@ def init_db():
                         END IF;
                     END $$;
                     ALTER TABLE paper_portfolio_balance ADD COLUMN IF NOT EXISTS source VARCHAR(50) NOT NULL DEFAULT 'trading212';
-                    ALTER TABLE paper_portfolio_balance ADD COLUMN IF NOT EXISTS secured_balance NUMERIC NOT NULL DEFAULT 0;
                     -- Ensure UNIQUE constraint on source column
                     DO $$
                     BEGIN
@@ -566,15 +520,10 @@ def init_db():
                     END $$;
                 """)
 
-                # Seed the double portfolio balances
+                # Seed the Trading 212 paper portfolio balance
                 cur.execute("""
                     INSERT INTO paper_portfolio_balance (source, paper_cash_balance, total_nav)
                     VALUES ('trading212', 100000, 100000)
-                    ON CONFLICT (source) DO NOTHING;
-                """)
-                cur.execute("""
-                    INSERT INTO paper_portfolio_balance (source, paper_cash_balance, total_nav)
-                    VALUES ('bybit', 10000, 10000)
                     ON CONFLICT (source) DO NOTHING;
                 """)
 
@@ -718,39 +667,6 @@ def init_db():
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_paper_eval_timestamp ON paper_evaluations (timestamp DESC)")
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_paper_eval_strat_asset ON paper_evaluations (strategy_name, asset)")
 
-                # 7. Create Conversion Accumulator table
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS conversion_accumulator (
-                        id SERIAL PRIMARY KEY,
-                        source VARCHAR(50) NOT NULL DEFAULT 'bybit',
-                        amount NUMERIC NOT NULL,
-                        trade_ref VARCHAR(100) DEFAULT '',
-                        drained BOOLEAN NOT NULL DEFAULT FALSE,
-                        conversion_id VARCHAR(100) DEFAULT NULL,
-                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                        drained_at TIMESTAMP WITH TIME ZONE DEFAULT NULL
-                    )
-                """)
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_conv_acc_source_drained ON conversion_accumulator (source, drained)")
-
-                # 8. Create Conversion Audit Log table
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS conversion_audit_log (
-                        id SERIAL PRIMARY KEY,
-                        client_order_id VARCHAR(100) NOT NULL UNIQUE,
-                        broker_order_id VARCHAR(100),
-                        status VARCHAR(50) NOT NULL,
-                        qty_usdc NUMERIC NOT NULL,
-                        filled_qty_eur NUMERIC DEFAULT 0,
-                        avg_fill_price NUMERIC DEFAULT 0,
-                        fee_usdc NUMERIC DEFAULT 0,
-                        error_message TEXT,
-                        dry_run BOOLEAN NOT NULL DEFAULT TRUE,
-                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_conv_audit_status ON conversion_audit_log (status)")
-                
                 # Migrations: Alter timestamp columns to TIMESTAMP WITH TIME ZONE
                 cur.execute("ALTER TABLE paper_positions ALTER COLUMN updated_at TYPE TIMESTAMP WITH TIME ZONE;")
                 cur.execute("ALTER TABLE paper_transactions ALTER COLUMN timestamp TYPE TIMESTAMP WITH TIME ZONE;")

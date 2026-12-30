@@ -29,7 +29,7 @@ PaperTradingEngine (engine.py)
     │
     └── Cycle 60s ──► SignalExecutor.update_portfolio_nav(conn)
                            │
-                           ├── 1. Fetch broker balances (T212 API / Bybit API)
+                           ├── 1. Fetch broker balances (T212 API)
                            ├── 2. Fetch position prices (Redis MGET batch)
                            ├── 3. SQL fallback (ANY() batch)
                            ├── 4. Compute PnL (vectorized)

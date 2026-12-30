@@ -6,7 +6,6 @@ import requests
 from fastapi.testclient import TestClient
 
 from backtest_engine.live.trading212.client import Trading212Client
-from backtest_engine.live.bybit.client import BybitClient
 from backtest_engine.live.connection import _build_asyncpg_ssl, FailoverRedisClient
 from run_paper_trader import app, setup_siem_logging
 
@@ -43,35 +42,6 @@ def test_trading212_tenacity_retries():
         with pytest.raises(requests.exceptions.HTTPError):
             client._request("GET", "/equity/positions", max_retries=3, backoff_factor=0.01)
         assert mock_req.call_count == 1
-
-
-def test_bybit_tenacity_retries_and_signature_regeneration():
-    """
-    Given a BybitClient
-    When signed requests are retried
-    Then it must regenerate timestamps and signatures for each attempt.
-    """
-    config = MagicMock()
-    config.base_url = "https://api-demo.bybit.com"
-    config.api_key = "key"
-    config.api_secret = "sec"
-
-    client = BybitClient(config)
-
-    mock_res_500 = MagicMock(status_code=500)
-    mock_res_200 = MagicMock(status_code=200)
-
-    with patch("requests.request", side_effect=[mock_res_500, mock_res_200]) as mock_req:
-        res = client._request("POST", "/v5/order/create", json_data={"qty": "1"}, signed=True, max_retries=2, backoff_factor=0.01)
-        assert res.status_code == 200
-        assert mock_req.call_count == 2
-
-        calls = mock_req.call_args_list
-        ts_1 = calls[0][1]["headers"]["X-BAPI-TIMESTAMP"]
-        ts_2 = calls[1][1]["headers"]["X-BAPI-TIMESTAMP"]
-
-        assert ts_1 is not None
-        assert ts_2 is not None
 
 
 def test_csrf_content_type_validation_and_audit_logging():

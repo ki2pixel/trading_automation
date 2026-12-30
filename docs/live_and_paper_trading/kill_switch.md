@@ -66,7 +66,7 @@ Point d'entrée unique par worker. Actions déclenchées à la réception d'un o
 |:---|:---|:---|
 | 1 | Marquer `_trading_suspended = True` (flag global) | Immédiat |
 | 2 | Snapshot des positions ouvertes (PostgreSQL) | 10s |
-| 3 | Cancel ALL pending orders (Trading 212 + Bybit) | 10s/broker |
+| 3 | Cancel ALL pending orders (Trading 212) | 10s |
 | 4 | Persister l'état `KILL_SWITCH_ACTIVE` dans Redis | 5s |
 | 5 | Écrire confirmation JSON dans `trading_audit.log` | - |
 | 6 | Basculer en mode Close-Only (sorties autorisées, entrées bloquées) | Immédiat |

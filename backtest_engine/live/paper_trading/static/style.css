@@ -5,7 +5,6 @@
     --glass-shadow: 0 12px 40px 0 rgba(0, 0, 0, 0.5);
     --accent-primary: #3b82f6;
     --accent-secondary: #8b5cf6;
-    --accent-crypto: #f0b90b;
     --text-main: #f8fafc;
     --text-muted: #64748b;
     --text-light: #94a3b8;
@@ -403,15 +402,9 @@ h1, h2, h3, h4 {
 /* Portfolio Ecosystem Grid */
 .portfolio-ecosystem-grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr;
     gap: 1.5rem;
     margin-bottom: 1.5rem;
-}
-
-@media (max-width: 1024px) {
-    .portfolio-ecosystem-grid {
-        grid-template-columns: 1fr;
-    }
 }
 
 .ecosystem-column {
@@ -456,27 +449,9 @@ h1, h2, h3, h4 {
     background: var(--accent-primary);
 }
 
-.kpi-card.highlight-crypto::before {
-    background: var(--accent-crypto);
-}
-
 .kpi-card.highlight {
     background: linear-gradient(135deg, rgba(59, 130, 246, 0.1) 0%, rgba(22, 30, 49, 0.7) 100%);
     border: 1px solid rgba(59, 130, 246, 0.2);
-}
-
-.kpi-card.highlight-crypto {
-    background: linear-gradient(135deg, rgba(240, 185, 11, 0.08) 0%, rgba(22, 30, 49, 0.7) 100%);
-    border: 1px solid rgba(240, 185, 11, 0.2);
-}
-
-.kpi-card.highlight-secured::before {
-    background: #10b981; /* Emerald/Stablecoin Green */
-}
-
-.kpi-card.highlight-secured {
-    background: linear-gradient(135deg, rgba(16, 185, 129, 0.08) 0%, rgba(22, 30, 49, 0.7) 100%);
-    border: 1px solid rgba(16, 185, 129, 0.2);
 }
 
 .kpi-title {

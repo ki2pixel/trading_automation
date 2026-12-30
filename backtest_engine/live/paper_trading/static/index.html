@@ -55,10 +55,6 @@
                             <span class="heartbeat-dot offline" id="hb-trading212"></span>
                             <span class="heartbeat-label">T212 Feed</span>
                         </div>
-                        <div class="heartbeat-item" id="hb-bybit-container" title="Last price update for Bybit">
-                            <span class="heartbeat-dot offline" id="hb-bybit"></span>
-                            <span class="heartbeat-label">Bybit Feed</span>
-                        </div>
                     </div>
                     
                     <div class="kill-switch-status" id="kill-switch-status" role="status" aria-live="polite">
@@ -105,33 +101,6 @@
                             <div class="kpi-card glass-panel highlight">
                                 <div class="kpi-title">T212 Open PnL</div>
                                 <div class="kpi-value" id="kpi-t212-pnl">€0.00</div>
-                            </div>
-                        </div>
-                    </div>
-                    
-                    <!-- Crypto Ecosystem -->
-                    <div class="ecosystem-column">
-                        <h3 class="ecosystem-title">Crypto Portfolio (Bybit EU USDT)</h3>
-                        <div class="kpi-grid">
-                            <div class="kpi-card glass-panel">
-                                <div class="kpi-title">Bybit Total NAV</div>
-                                <div class="kpi-value" id="kpi-bybit-nav">USDT 0.00</div>
-                            </div>
-                            <div class="kpi-card glass-panel">
-                                <div class="kpi-title">Bybit Cash Balance</div>
-                                <div class="kpi-value" id="kpi-bybit-cash">USDT 0.00</div>
-                            </div>
-                            <div class="kpi-card glass-panel">
-                                <div class="kpi-title">Bybit Allocated</div>
-                                <div class="kpi-value" id="kpi-bybit-allocated">USDT 0.00</div>
-                            </div>
-                            <div class="kpi-card glass-panel highlight-crypto">
-                                <div class="kpi-title">Bybit Open PnL</div>
-                                <div class="kpi-value" id="kpi-bybit-pnl">USDT 0.00</div>
-                            </div>
-                            <div class="kpi-card glass-panel highlight-secured">
-                                <div class="kpi-title">Bybit Secured (USDC/EUR)</div>
-                                <div class="kpi-value" id="kpi-bybit-secured">€0.00</div>
                             </div>
                         </div>
                     </div>
@@ -377,7 +346,7 @@
                 <svg viewBox="0 0 24 24" width="48" height="48" stroke="#ef4444" stroke-width="2" fill="none"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
             </div>
             <h3 id="panic-modal-title">Liquidate All Positions?</h3>
-            <p class="modal-warning-text" id="panic-modal-desc">This will immediately sell all open positions across all portfolios (Trading 212 and Bybit) at the current market prices. This action is irreversible.</p>
+            <p class="modal-warning-text" id="panic-modal-desc">This will immediately sell all open positions in the Trading 212 portfolio at the current market prices. This action is irreversible.</p>
             
             <div class="double-confirm-container">
                 <label class="checkbox-label" style="margin-bottom: 8px;">

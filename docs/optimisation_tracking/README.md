@@ -19,14 +19,13 @@ Stratégies documentées :
 - `msl_trend/` : MSL Friendly Trend (Stratégie à 1 passe, complétée)
 - `pivot_retest/` : Pivot Breakout Retest Signals (Passes 1 et 2 complétées)
 - `3commas_bot/` : Croisement de MAs (Passes 1, 2 et 3 complétées)
-- `adaptive_volatility_trend/` : Adaptive Volatility Trend (Passe 1 et 2 complétées)
 - `bjorgum_double_tap/` : Bjorgum Double Tap (Passe 1 complétée, échec de détection d'edge)
-- `cybernetic_hilbert/` : Cybernetic Hilbert (Passes 1, 2 et 3 complétées)
 - `noise_boundary_intraday/` : Noise Boundary Intraday (Passes 1, 2 et 3 complétées)
 - `range_filter/` : Range Filter (Stratégie à 1 passe, complétée)
 - `smart_trader_geometric/` : Smart Trader Geometric (Passes 1, 2 et 3 complétées)
 - `adaptive_trend_classification/` : Adaptive Trend Classification (Passes 1 et 2 complétées)
-- `momentum_based_zigzag/` : Momentum-based ZigZag avec QQE (Passe 1 complétée)
+
+Les rapports historiques des stratégies `adaptive_volatility_trend`, `cybernetic_hilbert`, `hmm_regime_filter` et `momentum_based_zigzag` (qui incluaient des campagnes d'extension crypto abandonnées) sont archivés dans `docs/audit/old/optimisation_tracking/`.
 
 Chaque stratégie dispose de son propre sous-dossier contenant :
 - Un fichier par passe (ex: `passe_1_signal.md`) qui détaille les résultats de l'optimiseur, les symboles et timeframes performants, et les paramètres retenus.

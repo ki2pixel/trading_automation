@@ -422,21 +422,6 @@ class KillSwitchListener:
 
         cancel_failures: list[str] = []
 
-        if self.engine and getattr(self.engine, "bybit_client", None):
-            try:
-                logger.info("[KillSwitch] Cancelling all Bybit Spot orders...")
-                await asyncio.to_thread(
-                    self.engine.bybit_client._request,
-                    "POST",
-                    "/v5/order/cancel-all",
-                    json_data={"category": "spot"},
-                    signed=True,
-                )
-                logger.info("[KillSwitch] All Bybit Spot orders successfully cancelled.")
-            except Exception as e:
-                cancel_failures.append(f"Bybit: {e}")
-                logger.exception("[KillSwitch] Failed to cancel Bybit orders")
-
         if self.engine and getattr(self.engine, "t212_client", None):
             try:
                 logger.info("[KillSwitch] Cancelling all Trading 212 open orders...")

@@ -1737,7 +1737,7 @@ class BackendSecurityTests(unittest.TestCase):
             strategy = "hma_crossover"
             strategy_dir = repo_root / output_dir / strategy
 
-            btc_dir = strategy_dir / "BTCUSDT"
+            btc_dir = strategy_dir / "AAPL"
             btc_run = btc_dir / "T20240101_120000"
             btc_run.mkdir(parents=True)
 
@@ -1795,7 +1795,7 @@ class BackendSecurityTests(unittest.TestCase):
             strategy_dir = repo_root / "reports" / "local_optimizer" / "hma_crossover"
             strategy_dir.mkdir(parents=True)
 
-            pd.DataFrame({"SYMBOL": ["BTCUSDT"], "BEST_SCORE": [10.0]}).to_parquet(strategy_dir / "global_summary.parquet", engine="pyarrow")
+            pd.DataFrame({"SYMBOL": ["AAPL"], "BEST_SCORE": [10.0]}).to_parquet(strategy_dir / "global_summary.parquet", engine="pyarrow")
             (strategy_dir / "global_summary.html").write_text("<html>Summary</html>", encoding="utf-8")
 
             app = create_optimizer_app(
@@ -1810,7 +1810,7 @@ class BackendSecurityTests(unittest.TestCase):
             self.assertEqual(parquet_response.headers["content-type"], "application/octet-stream")
             import io
             summary_frame = pd.read_parquet(io.BytesIO(parquet_response.content))
-            self.assertIn("BTCUSDT", list(summary_frame["SYMBOL"]))
+            self.assertIn("AAPL", list(summary_frame["SYMBOL"]))
 
             # Serve HTML
             html_response = client.get("/api/global-analysis/hma_crossover/global_summary.html")
@@ -1825,7 +1825,7 @@ class BackendSecurityTests(unittest.TestCase):
     def test_fastapi_viewer_timeframes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo_root = Path(tmp).resolve()
-            symbol_dir = repo_root / "reports" / "local_optimizer" / "hma_crossover" / "BTCUSDT"
+            symbol_dir = repo_root / "reports" / "local_optimizer" / "hma_crossover" / "AAPL"
             run_dir = symbol_dir / "T20240101_120000"
             run_dir.mkdir(parents=True)
 
@@ -1839,14 +1839,14 @@ class BackendSecurityTests(unittest.TestCase):
             client = TestClient(app)
 
             # Success
-            response = client.get("/api/viewer/timeframes", params={"symbol": "BTCUSDT", "strategy": "hma_crossover"})
+            response = client.get("/api/viewer/timeframes", params={"symbol": "AAPL", "strategy": "hma_crossover"})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json(), {
                 "timeframes": [{"value": "1h", "label": "1 heure", "minutes": 60}]
             })
 
             # Empty state
-            response_empty = client.get("/api/viewer/timeframes", params={"symbol": "ETHUSDT"})
+            response_empty = client.get("/api/viewer/timeframes", params={"symbol": "MSFT"})
             self.assertEqual(response_empty.status_code, 200)
             self.assertEqual(response_empty.json(), {"timeframes": []})
 

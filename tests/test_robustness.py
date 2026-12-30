@@ -16,12 +16,6 @@ from backtest_engine.web import create_optimizer_app
 
 # --- Test suite for Robustness (Phase 4) ---
 
-@pytest.fixture(autouse=True)
-def reset_eurusd_cache():
-    import backtest_engine.live.utils as utils
-    utils._eurusd_cache_rate = None
-    utils._eurusd_cache_expiry = 0.0
-
 def test_custom_exceptions():
     """
     Given the custom paper trading exceptions
@@ -142,33 +136,6 @@ def test_network_timeouts_constants():
 
 
 @patch("requests.request")
-def test_bybit_client_timeout(mock_request):
-    """
-    Given the BybitClient
-    When requests.request raises requests.exceptions.Timeout
-    Then it should retry and eventually raise RequestsException
-    """
-    from backtest_engine.live.bybit.client import BybitClient
-    from backtest_engine.live.bybit.config import BybitConfig
-    import requests
-
-    mock_request.side_effect = requests.exceptions.Timeout("Request timed out")
-
-    with patch.dict(os.environ, {"BYBIT_API_KEY": "mock_key", "BYBIT_API_SECRET": "mock_secret", "BYBIT_BASE_URL": "http://mock-bybit"}):
-        config = BybitConfig(dotenv_path="/nonexistent")
-    client = BybitClient(config)
-
-    with patch("time.sleep") as mock_sleep:
-        with pytest.raises(requests.exceptions.RequestException):
-            client.get_ticker_price("BTCUSDT")
-
-    assert mock_request.call_count == 3
-    # Check that it passed timeout=10.0 (or whatever NETWORK_TIMEOUT_DEFAULT is)
-    kwargs = mock_request.call_args[1]
-    assert kwargs["timeout"] == 10.0
-
-
-@patch("requests.request")
 def test_trading212_client_timeout(mock_request):
     """
     Given the Trading212Client
@@ -192,27 +159,6 @@ def test_trading212_client_timeout(mock_request):
     assert mock_request.call_count == 3
     kwargs = mock_request.call_args[1]
     assert kwargs["timeout"] == 10.0
-
-
-@patch("urllib.request.urlopen")
-def test_eurusd_rate_timeout(mock_urlopen):
-    """
-    Given the get_eurusd_rate function
-    When the database fails and public API times out (raises URLError)
-    Then it should catch the exception and fall back to the static rate
-    """
-    from backtest_engine.live.paper_trading.engine import get_eurusd_rate
-    from decimal import Decimal
-    import urllib.error
-
-    mock_conn = MagicMock()
-    mock_cursor = mock_conn.cursor.return_value.__enter__.return_value
-    mock_cursor.fetchone.side_effect = Exception("DB failed")
-
-    mock_urlopen.side_effect = urllib.error.URLError("Connection timed out")
-
-    rate = get_eurusd_rate(mock_conn)
-    assert rate == Decimal("1.08")
 
 
 @patch("requests.request")
@@ -344,190 +290,6 @@ def test_trading212_client_precision_mismatch(mock_request):
         assert len(calls) == 2
         assert calls[0][1]["json_data"]["quantity"] == 13.256739
         assert calls[1][1]["json_data"]["quantity"] == 13.257
-
-
-# ---------------------------------------------------------
-# Phase 4 Robustness and Recovery Tests
-# ---------------------------------------------------------
-
-def test_bybit_conversion_crash_recovery():
-    """
-    Given a SpotConversionRouter
-    When an order was already submitted but crashed, returning duplicate orderLinkId on retry
-    Then the router must recover the filled status and drain the accumulator
-    """
-    from backtest_engine.live.bybit.conversion.spot_router import SpotConversionRouter
-    from backtest_engine.live.bybit.conversion.order_types import ConversionOrder, ConversionOrderStatus
-    from backtest_engine.live.bybit.conversion.margin_simulator import MarginCheckResult
-    from decimal import Decimal
-
-    conn_mock = MagicMock()
-    cur_mock = MagicMock()
-    conn_mock.cursor.return_value.__enter__.return_value = cur_mock
-
-    # 1. No unfinished order initially, but should trigger = True (with balance 20)
-    # The query for step 0 checks if there is any unfinished order in status PENDING/SUBMITTED/PARTIAL
-    cur_mock.fetchone.side_effect = [
-        None, # Step 0 check: no unfinished order
-        (True, Decimal("20.00")), # accumulator.should_trigger
-    ]
-
-    accumulator_mock = MagicMock()
-    accumulator_mock.should_trigger.return_value = (True, Decimal("20.00"))
-
-    margin_sim_mock = MagicMock()
-    margin_sim_mock.is_locked = False
-    margin_sim_mock.check_conversion_safety.return_value = MarginCheckResult(
-        is_safe=True,
-        margin_state=None,
-        post_conversion_equity=Decimal("0"),
-        required_minimum=Decimal("0"),
-        headroom=Decimal("0"),
-        reason=""
-    )
-
-    client_mock = MagicMock()
-
-    # Mock POST returning duplicate orderLinkId
-    response_post_mock = MagicMock()
-    response_post_mock.json.return_value = {
-        "retCode": 110071,
-        "retMsg": "Duplicate orderLinkId"
-    }
-
-    # Mock GET /v5/order/realtime returning Filled status
-    response_get_mock = MagicMock()
-    response_get_mock.json.return_value = {
-        "retCode": 0,
-        "result": {
-            "list": [
-                {
-                    "orderId": "bybit_order_crashed_123",
-                    "orderStatus": "Filled",
-                    "cumExecQty": "18.50",
-                    "avgPrice": "1.08"
-                }
-            ]
-        }
-    }
-
-    client_mock._request.side_effect = [response_post_mock, response_get_mock]
-
-    router = SpotConversionRouter(
-        client_mock, accumulator_mock, margin_sim_mock, dry_run=False
-    )
-
-    # Mock DB PTC query
-    with patch("backtest_engine.live.connection.get_db_connection") as mock_db_conn:
-        mock_conn_inner = MagicMock()
-        mock_cur_inner = MagicMock()
-        mock_db_conn.return_value.__enter__.return_value = mock_conn_inner
-        mock_conn_inner.cursor.return_value.__enter__.return_value = mock_cur_inner
-        # Return NAV and reference price for PTC check
-        mock_cur_inner.fetchone.side_effect = [
-            (Decimal("100000.00"),), # NAV
-            (Decimal("1.08"),),      # Price eurusd
-        ]
-
-        order = router.try_convert(conn_mock)
-
-    assert order is not None
-    assert order.status == ConversionOrderStatus.FILLED
-    assert order.broker_order_id == "bybit_order_crashed_123"
-    assert order.filled_qty_eur == Decimal("18.50")
-
-    # Confirm accumulator is drained on verified filled status
-    accumulator_mock.drain.assert_called_once_with(conn_mock, order.client_order_id, order.submitted_at)
-
-def test_bybit_conversion_dry_run_not_destructive():
-    """
-    Given a SpotConversionRouter in dry-run mode
-    When try_convert is executed
-    Then it should NOT drain the accumulator buffer
-    """
-    from backtest_engine.live.bybit.conversion.spot_router import SpotConversionRouter
-    from backtest_engine.live.bybit.conversion.margin_simulator import MarginCheckResult
-    from backtest_engine.live.bybit.conversion.order_types import ConversionOrderStatus
-    from decimal import Decimal
-
-    conn_mock = MagicMock()
-    cur_mock = MagicMock()
-    conn_mock.cursor.return_value.__enter__.return_value = cur_mock
-
-    # Step 0 check: no unfinished order
-    cur_mock.fetchone.return_value = None
-
-    accumulator_mock = MagicMock()
-    accumulator_mock.should_trigger.return_value = (True, Decimal("20.00"))
-
-    margin_sim_mock = MagicMock()
-    margin_sim_mock.is_locked = False
-    margin_sim_mock.check_conversion_safety.return_value = MarginCheckResult(
-        is_safe=True,
-        margin_state=None,
-        post_conversion_equity=Decimal("0"),
-        required_minimum=Decimal("0"),
-        headroom=Decimal("0"),
-        reason=""
-    )
-
-    client_mock = MagicMock()
-    router = SpotConversionRouter(
-        client_mock, accumulator_mock, margin_sim_mock, dry_run=True
-    )
-
-    # Mock DB PTC query
-    with patch("backtest_engine.live.connection.get_db_connection") as mock_db_conn:
-        mock_conn_inner = MagicMock()
-        mock_cur_inner = MagicMock()
-        mock_db_conn.return_value.__enter__.return_value = mock_conn_inner
-        mock_conn_inner.cursor.return_value.__enter__.return_value = mock_cur_inner
-        mock_cur_inner.fetchone.side_effect = [
-            (Decimal("100000.00"),), # NAV
-            (Decimal("1.08"),),      # Price eurusd
-        ]
-
-        order = router.try_convert(conn_mock)
-
-    assert order is not None
-    assert order.status == ConversionOrderStatus.FILLED
-
-    # Accumulator MUST NOT be drained in dry_run
-    accumulator_mock.drain.assert_not_called()
-
-
-def test_margin_simulator_available_balance():
-    """
-    Given a UTAMarginSimulator
-    When checking conversion safety but the required USDC amount exceeds available balance
-    Then the check should return unsafe even if maintenance margin is zero
-    """
-    from backtest_engine.live.bybit.conversion.margin_simulator import UTAMarginSimulator
-    from decimal import Decimal
-
-    client_mock = MagicMock()
-    client_mock.config.base_currency = "USDC"
-    # Available balance 2000, equity 5000, maintenance margin 0
-    client_mock.get_account_summary.return_value = {
-        "retCode": 0,
-        "result": {
-            "list": [
-                {
-                    "totalEquity": "5000.00",
-                    "totalMaintenanceMargin": "0.00",
-                    "totalAvailableBalance": "2000.00"
-                }
-            ]
-        }
-    }
-
-    sim = UTAMarginSimulator(client_mock)
-
-    # Try converting 3000 USDC (exceeds available balance of 2000)
-    result = sim.check_conversion_safety(Decimal("3000.00"))
-    assert result.is_safe is False
-    assert "exceeds available balance" in result.reason
-    assert sim.is_locked is True
 
 
 def test_stale_redis_price_resolution():

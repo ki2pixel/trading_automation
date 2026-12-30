@@ -22,7 +22,7 @@ Table de perspectives de test :
 | TC-N-04 | Résultat complet + barre suivante `t+1` + hit config sœur | Équivalence – cache léger & GC | `(ts, (bool, bool))` seul gardé ; `run_result` GC ; hit saute `run_function` | `len == 1` après `t+1` |
 | TC-B-01 | Insertion de `_STRATEGY_CACHE_MAX_ENTRIES + 1` clés | Limite – `max + 1` (`128 + 1`) | Taille plafonnée à `128`, plus ancienne évincée | Éviction FIFO |
 | TC-N-05 | 2 configs actives avec défaut (`1`) vs `PAPER_TRADER_EVAL_WORKERS=2` | Équivalence – séquentiel vs parallèle | Défaut sans `ThreadPoolExecutor` ; env `2` avec `max_workers=2` | Zéro arène thread par défaut |
-| TC-N-06 | Même actif `BTCUSDT` sur `15m` et `1h` | Équivalence – partage `_df_1m_cache` | Deux TF évalués malgré suppression de `candles_by_ticker` | Réutilisation `df_1m` |
+| TC-N-06 | Même actif `AAPL` sur `15m` et `1h` | Équivalence – partage `_df_1m_cache` | Deux TF évalués malgré suppression de `candles_by_ticker` | Réutilisation `df_1m` |
 | TC-E-04 | `run_result` sans `.bars` ou sans `last_closed_time` | Erreur – contrat retour invalide | Exception capturée dans `_parallel_results`, cache intact | Résilience extraction |
 | TC-E-05 | `run_result=None` (`NULL`) ou `strat_err=RuntimeError` | Limite – `NULL` / Erreur worker | `(None, err)` enregistré, aucun cache écrit, pas de crash | Fail-safe cycle |
 | TC-E-06 | `future.result()` lève `RuntimeError("pool broken")` ou `run_function` lève `ValueError` | Erreur – panne worker / pool | Config 1 en `'error'` (`ERROR`), config 2 reste `'active'` ; `_run_strategy_worker` retourne `(None, exc)` | Isolation par stratégie |
@@ -125,7 +125,6 @@ class _FakeCursor:
             return []
         if self._mode == "balances":
             return [
-                ("bybit", Decimal("5000"), Decimal("5000")),
                 ("trading212", Decimal("5000"), Decimal("5000")),
             ]
         if self._mode == "candles":
@@ -248,20 +247,20 @@ class TestStrategyResultCache:
     def test_cache_key_isolates_strategies_params_and_normalizes_asset_case(self) -> None:
         # Given: Stratégies/paramètres différents et variantes None/{} et casse ticker
         # When: Construction des clés canoniques
-        key_none = SignalExecutor._build_strategy_cache_key("strat_a", "BTCUSDT", "15m", None)
-        key_empty = SignalExecutor._build_strategy_cache_key("strat_a", "btcusdt", "15m", {})
-        key_other_strat = SignalExecutor._build_strategy_cache_key("strat_b", "btcusdt", "15m", {})
-        key_other_params = SignalExecutor._build_strategy_cache_key("strat_a", "btcusdt", "15m", {"len": 20})
+        key_none = SignalExecutor._build_strategy_cache_key("strat_a", "AAPL", "15m", None)
+        key_empty = SignalExecutor._build_strategy_cache_key("strat_a", "aapl", "15m", {})
+        key_other_strat = SignalExecutor._build_strategy_cache_key("strat_b", "aapl", "15m", {})
+        key_other_params = SignalExecutor._build_strategy_cache_key("strat_a", "aapl", "15m", {"len": 20})
 
         # Then: Normalisation minuscule et absence de collision
         assert key_none == key_empty
-        assert key_none[1] == "btcusdt"
+        assert key_none[1] == "aapl"
         assert len({key_none, key_other_strat, key_other_params}) == 3
 
     def test_record_outcome_stores_booleans_replaces_inplace_and_releases_run_result(self) -> None:
         # Given: Un executor et deux résultats complets pour barre t0 puis barre t1
         executor = SignalExecutor(is_market_open_func=lambda _: True)
-        cache_key = executor._build_strategy_cache_key("strat_a", "BTCUSDT", "15m", {"k": 1})
+        cache_key = executor._build_strategy_cache_key("strat_a", "AAPL", "15m", {"k": 1})
         ts0 = pd.Timestamp("2026-12-12T10:00:00Z")
         ts1 = pd.Timestamp("2026-12-12T10:15:00Z")
 
@@ -312,7 +311,7 @@ class TestStrategyResultCache:
         df_dummy = pd.DataFrame({"close": [100.0]})
 
         # When: Appel direct du worker thread-safe
-        res, err = SignalExecutor._run_strategy_worker(strat_info, df_dummy, {}, "BTCUSDT", 1000.0, "15m")
+        res, err = SignalExecutor._run_strategy_worker(strat_info, df_dummy, {}, "AAPL", 1000.0, "15m")
 
         # Then: Exception capturée et retournée sans propagation
         assert res is None
@@ -336,7 +335,7 @@ class TestStrategyResultCache:
         # Given: Trois cas d'échec (run_result=None, worker en erreur, extraction .bars invalide)
         executor = SignalExecutor(is_market_open_func=lambda _: True)
         ts = pd.Timestamp("2026-12-12T10:00:00Z")
-        key = executor._build_strategy_cache_key("strat_a", "BTCUSDT", "15m", {})
+        key = executor._build_strategy_cache_key("strat_a", "AAPL", "15m", {})
         parallel_results: Dict[int, Tuple[Optional[Tuple[bool, bool]], Optional[Exception]]] = {}
         worker_err = RuntimeError("worker failure")
 
@@ -377,13 +376,13 @@ class TestEvalCycleMemoryAndExecution:
     def test_sequential_execution_default_skips_thread_pool_and_parallel_uses_env(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Given: Deux configurations actives sur BTCUSDT et aucune variable env (défaut = 1)
+        # Given: Deux configurations actives sur AAPL et aucune variable env (défaut = 1)
         monkeypatch.delenv(EVAL_WORKERS_ENV, raising=False)
         configs = [
-            (1, "strat_a", "BTCUSDT", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
-            (2, "strat_b", "BTCUSDT", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {"p": 2}),
+            (1, "strat_a", "AAPL", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
+            (2, "strat_b", "AAPL", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {"p": 2}),
         ]
-        candle_rows = _make_1m_candle_rows("BTCUSDT", count=1500)
+        candle_rows = _make_1m_candle_rows("AAPL", count=1500)
         run_calls: List[str] = []
 
         def _counting_run(**kwargs: Any) -> _DummyRunResult:
@@ -436,18 +435,18 @@ class TestEvalCycleMemoryAndExecution:
     def test_cache_hit_skips_run_function_and_multi_tf_reuses_df_1m(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Given: Deux configs sur BTCUSDT en 15m et 1h (partageant _df_1m_cache après pop),
-        # puis une 3e config sœur partageant (strat_a, BTCUSDT, 15m, params) pour valider le cache hit
+        # Given: Deux configs sur AAPL en 15m et 1h (partageant _df_1m_cache après pop),
+        # puis une 3e config sœur partageant (strat_a, AAPL, 15m, params) pour valider le cache hit
         monkeypatch.delenv(EVAL_WORKERS_ENV, raising=False)
         configs_pass_1 = [
-            (1, "strat_a", "BTCUSDT", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
-            (2, "strat_b", "BTCUSDT", "1h", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
+            (1, "strat_a", "AAPL", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
+            (2, "strat_b", "AAPL", "1h", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
         ]
         configs_pass_2 = [
-            (1, "strat_a", "BTCUSDT", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
-            (3, "strat_a", "BTCUSDT", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
+            (1, "strat_a", "AAPL", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
+            (3, "strat_a", "AAPL", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
         ]
-        candle_rows = _make_1m_candle_rows("BTCUSDT", count=3200)
+        candle_rows = _make_1m_candle_rows("AAPL", count=3200)
         run_calls: List[str] = []
 
         def _tracking_run(**kwargs: Any) -> _DummyRunResult:
@@ -486,10 +485,10 @@ class TestEvalCycleMemoryAndExecution:
         # Given: PAPER_TRADER_EVAL_WORKERS=2 avec une future en exception et une future saine
         monkeypatch.setenv(EVAL_WORKERS_ENV, "2")
         configs = [
-            (1, "strat_fail", "BTCUSDT", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
-            (2, "strat_ok", "BTCUSDT", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {"v": 2}),
+            (1, "strat_fail", "AAPL", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
+            (2, "strat_ok", "AAPL", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {"v": 2}),
         ]
-        candle_rows = _make_1m_candle_rows("BTCUSDT", count=1500)
+        candle_rows = _make_1m_candle_rows("AAPL", count=1500)
         strat_info = self._mock_strategy(self._run_ok)
         executor = SignalExecutor(is_market_open_func=lambda _: True)
 
@@ -543,7 +542,7 @@ class TestEvalCycleMemoryAndExecution:
         # Given: Une base qui échoue avec psycopg2.Error lors du chargement des bougies 1m
         monkeypatch.delenv(EVAL_WORKERS_ENV, raising=False)
         configs = [
-            (1, "strat_a", "BTCUSDT", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
+            (1, "strat_a", "AAPL", "15m", 0.5, Decimal("1000"), Decimal("1000"), Decimal("1000"), None, {}),
         ]
         conn = _FakeConn(configs, candle_rows=[], candle_error=psycopg2.OperationalError("connection lost"))
         executor = SignalExecutor(is_market_open_func=lambda _: True)

@@ -127,7 +127,7 @@ def calculate_realized_volatility(series: pd.Series, periods: int = 252) -> floa
     log_returns = np.log(clean_series / clean_series.shift(1)).dropna()
     return float(log_returns.std() * np.sqrt(periods))
 
-def extract_statistical_signature(df: pd.DataFrame, target_col: str = 'close', is_crypto: bool = False) -> Dict[str, Any]:
+def extract_statistical_signature(df: pd.DataFrame, target_col: str = 'close') -> Dict[str, Any]:
     """
     Extrait le profil statistique complet (la signature) d'un jeu de données.
     """
@@ -147,8 +147,7 @@ def extract_statistical_signature(df: pd.DataFrame, target_col: str = 'close', i
 
     # Rendements journaliers pour la volatilité
     daily_series = series.resample('D').last().dropna()
-    periods = 365 if is_crypto else 252
-    vol = calculate_realized_volatility(daily_series, periods=periods)
+    vol = calculate_realized_volatility(daily_series, periods=252)
 
     adv = calculate_adv_currency(df_clean)
 

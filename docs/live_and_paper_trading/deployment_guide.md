@@ -2,9 +2,9 @@
 
 **TL;DR**: Ce guide fournit la procédure pas-à-pas pour configurer et déployer les modules temps réel (`run_ingestor.py` et `run_paper_trader.py`) sur Render; il explique également la gestion du double stockage Redis (Upstash) et PostgreSQL.
 
-Vous avez validé vos stratégies quantitatives en local. Vos fichiers Parquet de données historiques sont à jour et vos indicateurs calculés sont prêts. Vous souhaitez maintenant faire tourner vos algorithmes en continu sur un serveur distant (Render); mais vous vous heurtez aux configurations complexes: blocages géographiques des serveurs Bybit (erreur 403), clés d'API déclarées invalides (erreur 401) ou quotas Redis Upstash épuisés au bout de quelques heures de fonctionnement.
+Vous avez validé vos stratégies quantitatives en local. Vos fichiers Parquet de données historiques sont à jour et vos indicateurs calculés sont prêts. Vous souhaitez maintenant faire tourner vos algorithmes en continu sur un serveur distant (Render); mais vous vous heurtez aux configurations complexes: clés d'API Trading 212 déclarées invalides (erreur 401), rate limiting (429) ou quotas Redis Upstash épuisés au bout de quelques heures de fonctionnement.
 
-Ce document décrit comment déployer l'infrastructure live de manière stable et résiliente en contournant ces obstacles techniques.
+Ce document décrit comment déployer l'infrastructure live Trading 212 de manière stable et résiliente.
 
 ---
 
@@ -14,7 +14,7 @@ Pour exploiter le système en production, vous devez déployer deux services dis
 
 1. **Le Service Ingesteur** (`run_ingestor.py`):
    - **Type**: Web Service (si vous exposez l'API FastAPI des prix via `/prices`) ou Background Worker (si vous écrivez uniquement dans Redis/PostgreSQL sans port ouvert).
-   - **Rôle**: Récupère les ticks de prix toutes les minutes auprès de Trading 212 et Bybit EU, consolidant les prix réels.
+   - **Rôle**: Récupère les ticks de prix toutes les minutes auprès de Trading 212, consolidant les prix réels.
 2. **Le Service Paper Trader** (`run_paper_trader.py`):
    - **Type**: Web Service.
    - **Rôle**: Maintient le tableau de bord HTML/JS interactif pour piloter les setups, exécute le cycle périodique d'évaluation des stratégies, et enregistre les ordres virtuels dans la base de données PostgreSQL.
@@ -50,26 +50,16 @@ Configurez les variables suivantes dans l'onglet **Environment** de vos services
 - `T212_API_KEY_ID`: Votre identifiant de clé d'API Trading 212.
 - `T212_API_SECRET`: Votre clé secrète Trading 212.
 - `T212_ENV`: `demo` ou `live` (définit l'environnement global d'exécution du moteur).
-
-### Identifiants API Bybit EU
-- `BYBIT_API_KEY`: Votre clé d'API de démonstration Bybit.
-- `BYBIT_API_SECRET`: Votre clé secrète Bybit de démonstration.
+- `EXPECTED_T212_DEMO_KEY_HASH` / `EXPECTED_T212_LIVE_KEY_HASH`: Empreintes SHA256 attendues des secrets pour le failsafe anti-mélange d'environnements.
 
 ---
 
-## 3. Contournement des Limitations Géographiques et WAF
+## 3. Bonnes Pratiques API Trading 212
 
-Les serveurs cloud subissent des filtrages drastiques auprès des serveurs Bybit. Appliquez rigoureusement les deux règles architecturales suivantes pour éviter les blocages:
-
-### Règle 1: Localisation géographique du serveur (Erreur 403)
-Bybit bloque les requêtes provenant des instances cloud localisées aux États-Unis. Lors de la création de vos services sur Render, sélectionnez impérativement la région **Frankfurt (Germany)**. L'Allemagne est située dans la zone de licence autorisée de Bybit EU, ce qui évite le géo-blocage du CDN (Akamai/Cloudflare).
-
-### Règle 2: Association à une application tierce (Erreur 401/403)
-La réglementation européenne (MiCA) oblige Bybit EU à brider la création de clés d'API autonomes libres:
-1. Lors de la création de vos clés sur le portail Bybit EU (en mode **Demo Trading**), sélectionnez l'option **Connect to Third-Party Applications**.
-2. Dans la liste déroulante des applications autorisées, choisissez **Siebly SDK** (SDK open-source accrédité).
-3. Définissez les droits d'accès sur **Read-Write** et activez les autorisations pour le module **Unified Trading** (Spot, USDT/USDC Derivatives).
-4. Cette procédure force la validation de votre clé API en contournant l'obligation de lier votre compte à une plateforme d'automatisation payante.
+- **Failsafe d'environnement**: les hashes SHA256 des clés Trading 212 sont validés au démarrage; un secret de démo en `live` (ou inversement) provoque un arrêt immédiat (`ValueError`).
+- **Rate limiting**: la limite officielle est de 50 requêtes/minute. Le client applique un pacing et un backoff exponentiel sur les codes 429 et 5xx.
+- **Timeouts**: tous les appels HTTP utilisent `NETWORK_TIMEOUT_DEFAULT = 10` secondes.
+- **Périmètre**: seul le courtier Trading 212 est déployé pour l'ingestion et le Paper Trading.
 
 ---
 

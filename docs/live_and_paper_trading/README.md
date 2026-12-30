@@ -1,6 +1,6 @@
 # Architecture du Moteur de Paper Trading et Ingestion Live
 
-**TL;DR**: Le système d'exécution s'appuie sur une séparation stricte entre l'ingestion temps réel des prix (écrite dans Redis/PostgreSQL) et la boucle d'évaluation synchrone du moteur de trading; cela permet de simuler avec précision et résilience des portefeuilles Trading 212 et Bybit EU.
+**TL;DR**: Le système d'exécution s'appuie sur une séparation stricte entre l'ingestion temps réel des prix (écrite dans Redis/PostgreSQL) et la boucle d'évaluation synchrone du moteur de trading; cela permet de simuler avec précision et résilience un portefeuille Trading 212 unique.
 
 Vous développez des stratégies quantitatives complexes en local. Vos backtests affichent des performances exceptionnelles sur l'historique de données. Vous décidez alors de sauter le pas vers le marché réel. Vous configurez un script simple qui boucle sur des requêtes HTTP pour acheter ou vendre en direct, et vous vous heurtez immédiatement à de multiples murs: latences d'API, coupures de réseau, ordres rejetés pour fractionnement non géré ou capital insuffisant; c'est le "baptême du feu" de la production.
 
@@ -14,19 +14,19 @@ Pour comprendre comment le système réagit sans risquer un seul centime, nous u
 
 - Le cockpit et les commandes du pilote correspondent à l'interface de notre tableau de bord FastAPI/Web.
 - Le moteur physique du simulateur (vent, gravité, aérodynamique) est représenté par notre base de données locale (PostgreSQL/Redis) et les vraies données de marché.
-- Les pistes d'atterrissage et les connexions avec les bourses réelles sont modélisées par la double couche de connecteurs résilients de Trading 212 et Bybit EU.
+- Les pistes d'atterrissage et les connexions avec les marchés réels sont modélisées par le connecteur résilient Trading 212.
 
 Le code exécuté dans le simulateur de vol est le même que celui qui volera en conditions réelles; seules les sorties d'ordres vers les brokers sont redirigées vers des comptes de démonstration (Demo/Paper) ou simulées localement.
 
 ---
 
-## Le flux d'exécution bi-broker
+## Le flux d'exécution mono-portefeuille Trading 212
 
-Le système d'exécution gère deux environnements de trading de manière isolée et simultanée:
+Le système d'exécution gère un portefeuille unique alimenté par les flux de marché Trading 212:
 
 ```
                           +-----------------------------------+
-                          |  Live Market Data Feed (Bybit/T212)|
+                          |  Live Market Data Feed (T212)     |
                           +-----------------------------------+
                                             |
                                             v
@@ -102,15 +102,8 @@ Pour éviter d'interrompre l'exécution à cause d'un incident réseau ou d'une 
 
 ## Idées reçues vs Réalité technique
 
-### Le Testnet Bybit n'est pas le Paper Trading
-Un grand nombre de développeurs quantitatifs tentent de connecter leur bot au domaine `testnet.bybit.com` et se heurtent à des erreurs de connexion ou d'authentification:
-
-| Environnement | Testnet Bybit (Global) | Demo Trading (Bybit EU / Mainnet) |
-|---|---|---|
-| **Routage API** | `api-testnet.bybit.com` | `api-demo.bybit.com` |
-| **Zone Géographique** | Géo-bloqué en France (Restricted IP) | Autorisé en Europe (Conformité MiCA) |
-| **Liquidité** | Artificielle; carnets d'ordres vides | Haute fidélité; basée sur les carnets réels |
-| **Création Clé API** | Compte Testnet isolé requis | Intégrée au compte de production unifié |
+### Environnements Trading 212 Demo vs Live
+Le Paper Trading cible par défaut l'API de démonstration Trading 212 (`T212_ENV=demo`). Le routage réel des ordres vers ce compte est contrôlé par `T212_PAPER_ROUTING_ENABLED`. Les clés Demo et Live ne doivent jamais être mélangées: le failsafe SHA256 (`EXPECTED_T212_DEMO_KEY_HASH`, `EXPECTED_T212_LIVE_KEY_HASH`) refuse le démarrage en cas de correspondance croisée.
 
 ### REST API Polling vs WebSocket Streaming
 Interroger périodiquement un endpoint HTTP pour obtenir les prix en continu est inefficace:
@@ -129,24 +122,18 @@ Voici comment structurer l'instanciation de l'authentification et des environnem
 
 ### ❌ Mauvaise configuration: Mélanger les clés de production et de démo
 ```python
-# Utilisation d'enpoints de démonstration avec une clé API Mainnet (Production)
-session = HTTP(
-    testnet=True, # Mauvais: Testnet est géo-bloqué et isolé
-    api_key="MAINNET_API_KEY", # Provoquera une erreur 401 (API Key Invalid)
-    api_secret="MAINNET_API_SECRET"
-)
+# Clé live utilisée alors que T212_ENV=demo
+T212_ENV=demo
+T212_API_SECRET=<clé_live>  # Provoque un refus du failsafe SHA256
 ```
 
-### ✅ Bonne configuration: Initialisation robuste bi-broker
+### ✅ Bonne configuration: Initialisation robuste Trading 212
 ```python
-# Initialisation de Bybit pour le Paper Trading européen
-session = HTTP(
-    testnet=False, # Désactive le réseau de test géo-bloqué
-    demo=True,     # Force le routage vers l'API de démonstration
-    api_key=os.getenv("BYBIT_API_KEY"),
-    api_secret=os.getenv("BYBIT_API_SECRET"),
-    recv_window=10000 # Tolérance de latence augmentée pour Render
-)
+# Variables d'environnement cohérentes avec l'environnement cible
+T212_ENV=demo
+T212_API_KEY_ID=<clé_demo>
+T212_API_SECRET=<secret_demo>
+EXPECTED_T212_DEMO_KEY_HASH=<sha256_du_secret_demo>
 ```
 
 ---
@@ -220,7 +207,6 @@ if micro_position_missing:
 
 Le moteur de Paper Trading a fait l'objet d'audits de sécurité systématiques documentés:
 
-- **[Audit Backend (39 anomalies, 2026-07-17)](../audit/paper-trading-backend-2026-07-17.md)** — Kill Switch zombie, double entrée SignalExecutor, idempotence spot_router, race condition accumulator, rate limiting, timeouts Redis/DB, TTL margin_simulator, lock T212, anti-dérive scheduler.
-- **[Audit Frontend (23 anomalies, 2026-07-17)](../audit/paper-trading-frontend-2026-07-17.md)** — SSE auth handling, RedisRateLimiterMiddleware fail-open, invalidation cache perf_metrics, CSRF logout, AbortController timeout, debounce onglets, filtre asset server-side.
-- **[Guide de Déploiement](deployment_guide.md)** — Procédure Render, variables d'environnement, configuration bi-broker.
+- **Audits historiques** — documents archivés dans `docs/audit/old/` conservés à titre de traçabilité.
+- **[Guide de Déploiement](deployment_guide.md)** — Procédure Render, variables d'environnement, configuration Trading 212.
 

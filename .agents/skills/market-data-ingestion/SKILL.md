@@ -12,7 +12,7 @@ L'ingestion doit être résiliente (tolérance aux pannes réseau), conforme aux
 ## 2. Principes Fondamentaux & Contraintes
 
 - **WebSockets pour le Temps Réel**: Privilégier les connexions WebSocket persistantes pour les flux temps réel. Utiliser les API REST uniquement pour les requêtes historiques ou les snapshots de récupération.
-- **Mode Public-Only sans Clé (Render)**: Sur les environnements comme Render, l'ingestion des prix Bybit doit pouvoir s'exécuter sans clés privées configurées. Seuls les endpoints publics sont interrogés, et les endpoints signés ne doivent pas être appelés (lever une erreur ValueError explicite et contrôlée en cas de tentative).
+- **Credentials Ingestion**: L'ingestion des prix actions repose sur l'API Trading 212 authentifiée (`T212_API_KEY_ID`, `T212_API_SECRET`). En cas de clés absentes, échouer explicitement (`ValueError` contrôlée ou arrêt au démarrage) plutôt que d'appeler un endpoint signé sans authentification.
 - **Timeouts Réseau & Backoff Exponentiel**: Obligatoire pour toute interaction réseau. Chaque appel API doit comporter un timeout réseau centralisé (ex: `10.0`s). En cas de code `429 Too Many Requests` ou `5xx`, implémenter une logique de retries automatiques (ex: avec `tenacity` et backoff exponentiel).
 - **Normalisation**: Les structures de données reçues de courtiers distincts doivent être standardisées avant d'entrer dans le pipeline ou la DB.
 - **Nettoyage et Imputation**: Gérer les trous de liquidité. Ne jamais forwarder des valeurs `NaN` ou infinies. Si une bougie manque, imputer via Forward Fill ou interpoler selon le contexte.

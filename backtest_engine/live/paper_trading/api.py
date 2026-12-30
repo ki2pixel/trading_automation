@@ -16,7 +16,6 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse, RedirectResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, model_validator, Field
 from typing import Any
-from backtest_engine.live.utils import is_crypto_asset
 
 router = APIRouter(prefix="/api")
 
@@ -175,7 +174,7 @@ async def get_portfolio():
     try:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT source, paper_cash_balance, allocated_balance, total_nav, last_updated, secured_balance "
+                "SELECT source, paper_cash_balance, allocated_balance, total_nav, last_updated "
                 "FROM paper_portfolio_balance"
             )
             portfolio = {}
@@ -186,11 +185,9 @@ async def get_portfolio():
                     "allocated_balance": float(r["allocated_balance"]),
                     "total_nav": float(r["total_nav"]),
                     "last_updated": r["last_updated"].replace(tzinfo=timezone.utc).isoformat() if r["last_updated"] else None,
-                    "secured_balance": float(r["secured_balance"]),
                 }
-            for s in ('trading212', 'bybit'):
-                if s not in portfolio:
-                    portfolio[s] = {"cash_balance": 0.0, "allocated_balance": 0.0, "total_nav": 0.0, "last_updated": None, "secured_balance": 0.0}
+            if "trading212" not in portfolio:
+                portfolio["trading212"] = {"cash_balance": 0.0, "allocated_balance": 0.0, "total_nav": 0.0, "last_updated": None}
             return portfolio
     except HTTPException:
         raise
@@ -538,9 +535,8 @@ async def get_heartbeat():
                     "last_update": max_updated.isoformat(),
                     "seconds_ago": seconds_ago,
                 }
-            for s in ('trading212', 'bybit'):
-                if s not in status_map:
-                    status_map[s] = {"status": "offline", "last_update": None, "seconds_ago": None}
+            if 'trading212' not in status_map:
+                status_map['trading212'] = {"status": "offline", "last_update": None, "seconds_ago": None}
 
             # Fetch max timestamp from paper_transactions and paper_evaluations
             tx_row = await conn.fetchrow("SELECT MAX(timestamp) FROM paper_transactions")
@@ -602,9 +598,8 @@ async def panic_close_all(request: Request):
             async with conn.transaction():
                 # Q2-FIX: Prevent indefinite lock wait on FOR UPDATE
                 await conn.execute("SET LOCAL lock_timeout = '5000'")
-                # 1. Lock all balance rows first (consistent with signal_executor lock ordering)
+                # 1. Lock the balance row first (consistent with signal_executor lock ordering)
                 await conn.execute("SELECT 1 FROM paper_portfolio_balance WHERE source = 'trading212' FOR UPDATE")
-                await conn.execute("SELECT 1 FROM paper_portfolio_balance WHERE source = 'bybit' FOR UPDATE")
 
                 # 2. Fetch positions with FOR UPDATE lock to prevent concurrent modifications
                 positions = await conn.fetch(
@@ -632,14 +627,10 @@ async def panic_close_all(request: Request):
                     # Resolve price from batched lookup, fallback to position's stored price
                     live_price = price_map.get(asset.lower(), Decimal(str(pos["current_price"])))
 
-                    source = 'bybit' if is_crypto_asset(asset) else 'trading212'
-                    fee_rate = Decimal("0.0010") if source == 'bybit' else Decimal("0.0")
-
                     actual_revenue = qty * live_price
-                    sell_fee = actual_revenue * fee_rate
-                    net_revenue = actual_revenue - sell_fee
+                    net_revenue = actual_revenue
 
-                    total_entry_cost = (qty * entry_price) * (Decimal("1.0") + fee_rate)
+                    total_entry_cost = qty * entry_price
                     pnl = net_revenue - total_entry_cost
 
                     # 3. Delete position using RETURNING to verify we actually deleted it
@@ -651,30 +642,15 @@ async def panic_close_all(request: Request):
                         logger.warning(f"[PaperTrader] Position {pos_id} already closed/deleted by concurrent task. Skipping balance credit.")
                         continue
 
-                    # 4. Update balance — PT-10: align with SELL standard: credit secured_balance for Bybit profits
-                    if pnl > 0 and source == 'bybit':
-                        # Query EUR/USD rate directly via asyncpg (sync get_eurusd_rate uses psycopg2)
-                        eur_row = await conn.fetchrow("SELECT price FROM live_prices WHERE ticker = 'eurusd'")
-                        eurusd_rate = Decimal(str(eur_row["price"])) if eur_row and eur_row["price"] else Decimal("1.08")
-                        pnl_eur = pnl / eurusd_rate
-                        await conn.execute(
-                            "UPDATE paper_portfolio_balance "
-                            "SET paper_cash_balance = paper_cash_balance + $1, "
-                            "    secured_balance = secured_balance + $2, "
-                            "    allocated_balance = GREATEST(0, allocated_balance - $3), "
-                            "    last_updated = CURRENT_TIMESTAMP "
-                            "WHERE source = $4",
-                            total_entry_cost, pnl_eur, qty * entry_price, source,
-                        )
-                    else:
-                        await conn.execute(
-                            "UPDATE paper_portfolio_balance "
-                            "SET paper_cash_balance = paper_cash_balance + $1, "
-                            "    allocated_balance = GREATEST(0, allocated_balance - $2), "
-                            "    last_updated = CURRENT_TIMESTAMP "
-                            "WHERE source = $3",
-                            net_revenue, qty * entry_price, source,
-                        )
+                    # 4. Update balance
+                    await conn.execute(
+                        "UPDATE paper_portfolio_balance "
+                        "SET paper_cash_balance = paper_cash_balance + $1, "
+                        "    allocated_balance = GREATEST(0, allocated_balance - $2), "
+                        "    last_updated = CURRENT_TIMESTAMP "
+                        "WHERE source = $3",
+                        net_revenue, qty * entry_price, 'trading212',
+                    )
 
                     # Insert transaction
                     await conn.execute(

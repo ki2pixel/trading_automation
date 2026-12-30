@@ -1,6 +1,6 @@
 # Portfolio de Déploiement Immédiat
 
-Ce document consigne la liste exacte des **51 setups** identifiés pour un déploiement en production ou en paper-trading actif, suite à la campagne globale d'optimisation et d'arbitrage.
+Ce document consigne la liste exacte des **46 setups** identifiés pour un déploiement en production ou en paper-trading actif, suite à la campagne globale d'optimisation et d'arbitrage.
 
 ### Critères de Sélection
 Les setups ci-dessous cochent toutes les conditions de robustesse suivantes :
@@ -14,7 +14,7 @@ Les setups ci-dessous cochent toutes les conditions de robustesse suivantes :
 - **`cybernetic_hilbert`** ressort extrêmement fort sur `ZEAL.CO` (nécessite une petite surveillance manuelle initiale pour écarter tout overfitting résiduel).
 - **`momentum_based_zigzag`** et **`lorentzian_classification`** offrent d'excellents Profit Factors et des allocations Kelly élevées, parfaits pour la stabilité.
 
-## Les 51 Setups Validés (Triés par Poids Kelly décroissant)
+## Les 46 Setups Validés (Triés par Poids Kelly décroissant)
 
 | Stratégie | Actif | Timeframe | Profit Factor | Sharpe | Kelly Weight | Rendement Mensuel (€) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -42,7 +42,6 @@ Les setups ci-dessous cochent toutes les conditions de robustesse suivantes :
 | `3commas_bot` | **GMAB** | 15m | 1.61 | 1.21 | **0.70%** | 5.70 € |
 | `momentum_based_zigzag` | **AMS.MC** | 10m | 2.86 | 1.86 | **0.69%** | 1.42 € |
 | `hmm_regime_filter` | **NVO** | 45m | 2.21 | 1.30 | **0.68%** | 9.98 € |
-| `momentum_based_zigzag` | **dotusdt** | 45m | 2.86 | 1.23 | **0.67%** | 4.10 € |
 | `adaptive_volatility_trend` | **GMAB** | 5m | 1.86 | 2.18 | **0.66%** | 5.94 € |
 | `momentum_based_zigzag` | **daideeur** | 15m | 2.16 | 2.67 | **0.62%** | 2.70 € |
 | `hmm_regime_filter` | **NVO** | 60m | 1.92 | 1.34 | **0.62%** | 10.42 € |
@@ -51,8 +50,6 @@ Les setups ci-dessous cochent toutes les conditions de robustesse suivantes :
 | `pmax_explorer` | **GMAB** | 15m | 1.80 | 1.67 | **0.59%** | 4.46 € |
 | `hma_crossover` | **FPE.DE** | 30m | 1.63 | 1.01 | **0.59%** | 2.89 € |
 | `pmax_explorer` | **GMAB** | 30m | 1.84 | 1.70 | **0.58%** | 4.51 € |
-| `cybernetic_hilbert` | **dotusdt** | 60m | 1.65 | 2.24 | **0.57%** | 7.49 € |
-| `cybernetic_hilbert` | **ltcusdt** | 45m | 1.56 | 1.54 | **0.54%** | 58.69 € |
 | `cybernetic_hilbert` | **ZEAL.CO** | 30m | 1.59 | 3.24 | **0.54%** | 55.00 € |
 | `momentum_based_zigzag` | **akzanleur** | 30m | 1.81 | 1.16 | **0.54%** | 1.40 € |
 | `hmm_regime_filter` | **NVO** | 30m | 1.82 | 1.45 | **0.53%** | 10.55 € |
@@ -73,7 +70,7 @@ Les setups ci-dessous cochent toutes les conditions de robustesse suivantes :
 | `momentum_based_zigzag` | **cafreur** | 15m | 1.63 | 1.57 | **0.39%** | 0.38 € |
 
 
-## Shortlist Ciblée (37 Configurations)
+## Shortlist Ciblée (35 Configurations)
 
 Extraction par meilleur Rendement Mensuel (€) absolu par combinaison Stratégie/Actif, pour un Paper-Trading concentré :
 
@@ -86,7 +83,6 @@ Extraction par meilleur Rendement Mensuel (€) absolu par combinaison Stratégi
 | `hmm_regime_filter` | **NVO** | 30m | 1.82 | 1.45 | **0.53%** | 10.55 € |
 | `msl_trend` | **NVO** | 30m | 2.01 | 1.03 | **0.85%** | 9.97 € |
 | `3commas_bot` | **GMAB** | 60m | 2.27 | 1.65 | **1.16%** | 8.78 € |
-| `cybernetic_hilbert` | **dotusdt** | 60m | 1.65 | 2.24 | **0.57%** | 7.49 € |
 | `3commas_bot` | **FPE.DE** | 20m | 1.94 | 1.15 | **0.87%** | 7.01 € |
 | `adaptive_volatility_trend` | **dpwdeeur** | 45m | Inf | 1.22 | **3.02%** | 6.88 € |
 | `3commas_bot` | **teniteur** | 30m | 2.78 | 1.08 | **1.45%** | 6.83 € |
@@ -95,7 +91,6 @@ Extraction par meilleur Rendement Mensuel (€) absolu par combinaison Stratégi
 | `adaptive_volatility_trend` | **akzanleur** | 30m | Inf | 1.24 | **3.02%** | 5.65 € |
 | `pmax_explorer` | **GMAB** | 30m | 1.84 | 1.70 | **0.58%** | 4.51 € |
 | `hma_crossover` | **GMAB** | 45m | 1.95 | 1.84 | **0.70%** | 4.47 € |
-| `momentum_based_zigzag` | **dotusdt** | 45m | 2.86 | 1.23 | **0.67%** | 4.10 € |
 | `hma_crossover` | **FPE.DE** | 30m | 1.63 | 1.01 | **0.59%** | 2.89 € |
 | `momentum_based_zigzag` | **daideeur** | 15m | 2.16 | 2.67 | **0.62%** | 2.70 € |
 | `momentum_based_zigzag` | **SAP** | 30m | 5.53 | 1.13 | **1.43%** | 2.29 € |

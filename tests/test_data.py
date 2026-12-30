@@ -230,22 +230,22 @@ def test_list_canonical_symbols(tmp_path):
     (processed_dir / "market_data_10m").mkdir(parents=True)
 
     # Create mock parquet/csv files
-    # market_data_1m has 'BTCUSD', 'ETHUSD'
-    (processed_dir / "market_data_1m" / "BTCUSD.parquet").touch()
-    (processed_dir / "market_data_1m" / "ETHUSD.csv.gz").touch()
+    # market_data_1m has 'NVO', 'NVS'
+    (processed_dir / "market_data_1m" / "NVO.parquet").touch()
+    (processed_dir / "market_data_1m" / "NVS.csv.gz").touch()
 
-    # market_data_5m has 'BTCUSD', 'EURUSD'
-    (processed_dir / "market_data_5m" / "BTCUSD.parquet").touch()
+    # market_data_5m has 'NVO', 'EURUSD'
+    (processed_dir / "market_data_5m" / "NVO.parquet").touch()
     (processed_dir / "market_data_5m" / "EURUSD.parquet").touch()
 
     # market_data_10m has 'AAPL'
     (processed_dir / "market_data_10m" / "AAPL.parquet").touch()
 
-    # Test minutes == 1: should return only 1m symbols -> ['BTCUSD', 'ETHUSD']
+    # Test minutes == 1: should return only 1m symbols -> ['NVO', 'NVS']
     symbols_1m = list_canonical_symbols(Path("/"), processed_dir=processed_dir, timeframe_minutes=1)
-    assert symbols_1m == ['BTCUSD', 'ETHUSD']
+    assert symbols_1m == ['NVO', 'NVS']
 
-    # Test minutes == 10: should return union of 10m, 1m, and 5m symbols -> ['AAPL', 'BTCUSD', 'ETHUSD', 'EURUSD']
+    # Test minutes == 10: should return union of 10m, 1m, and 5m symbols -> ['AAPL', 'EURUSD', 'NVO', 'NVS']
     symbols_10m = list_canonical_symbols(Path("/"), processed_dir=processed_dir, timeframe_minutes=10)
-    assert symbols_10m == ['AAPL', 'BTCUSD', 'ETHUSD', 'EURUSD']
+    assert symbols_10m == ['AAPL', 'EURUSD', 'NVO', 'NVS']
 

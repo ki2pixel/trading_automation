@@ -14,8 +14,7 @@ VALIDATED_SETUPS = {
     "hmm_regime_filter": {
         "NVO": ["10m", "15m", "20m", "30m", "45m", "60m", "120m"],
         "abibeeur": ["10m", "15m", "45m"], "acfreur": ["10m", "15m"], "diaiteur": ["10m", "15m", "30m"],
-        "lxsdeeur": ["30m"], "mrkdeeur": ["10m", "15m", "30m", "45m"], "rifreur": ["10m", "15m"],
-        "bnbusdt": ["60m"]
+        "lxsdeeur": ["30m"], "mrkdeeur": ["10m", "15m", "30m", "45m"], "rifreur": ["10m", "15m"]
     },
     "noise_boundary_intraday": {"AMS.MC": ["60m", "120m"], "FPE.DE": ["120m"], "GMAB": ["30m"]},
     "momentum_based_zigzag": {
@@ -24,14 +23,11 @@ VALIDATED_SETUPS = {
         "NVS": ["5m"], "FPE.DE": ["20m"],
         "belgbeeur": ["10m"], "daideeur": ["15m"], "cafreur": ["15m"], "cpriteur": ["10m"],
         "vnadeeur": ["10m"], "randnleur": ["10m"], "akzanleur": ["30m"], "vpknleur": ["15m"],
-        "beideeur": ["15m"],
-        "dotusdt": ["30m", "45m"], "ltcusdt": ["30m", "45m"]
+        "beideeur": ["15m"]
     },
     "cybernetic_hilbert": {
         "NVO": ["45m"], "ZEAL.CO": ["15m", "20m", "30m", "45m", "60m"],
-        "lxsdeeur": ["60m"], "mrkdeeur": ["45m"],
-        "aptusdt": ["10m"], "dotusdt": ["10m", "45m", "60m"], "ltcusdt": ["30m", "45m"],
-        "ethusdt": ["45m"]
+        "lxsdeeur": ["60m"], "mrkdeeur": ["45m"]
     },
     "pmax_explorer": {"GMAB": ["15m", "30m"]},
     "range_filter": {"GMAB": ["20m", "30m"], "FPE.DE": ["45m", "240m"]},

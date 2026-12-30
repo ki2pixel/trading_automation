@@ -5,7 +5,7 @@ import {
 } from '../api.js';
 
 import { 
-    formatAmountForAsset,
+    formatCurrency,
     showToast, 
     showError, 
     setButtonLoading 
@@ -70,22 +70,22 @@ export const fetchConfigs = async (forceRefresh = false) => {
 
             // Column 5: Initial Capital
             const tdInitCap = document.createElement('td');
-            tdInitCap.textContent = formatAmountForAsset(conf.asset, conf.initial_capital);
+            tdInitCap.textContent = formatCurrency(conf.initial_capital);
             tr.appendChild(tdInitCap);
 
             // Column 6: Initial Capital Bucket
             const tdInitBucket = document.createElement('td');
-            tdInitBucket.textContent = formatAmountForAsset(conf.asset, conf.initial_capital_bucket);
+            tdInitBucket.textContent = formatCurrency(conf.initial_capital_bucket);
             tr.appendChild(tdInitBucket);
 
             // Column 7: Max Capital Bucket
             const tdMaxBucket = document.createElement('td');
-            tdMaxBucket.textContent = formatAmountForAsset(conf.asset, conf.max_capital_bucket);
+            tdMaxBucket.textContent = formatCurrency(conf.max_capital_bucket);
             tr.appendChild(tdMaxBucket);
 
             // Column 8: Max Entry Price
             const tdMaxEntry = document.createElement('td');
-            tdMaxEntry.textContent = formatAmountForAsset(conf.asset, conf.max_entry_price);
+            tdMaxEntry.textContent = formatCurrency(conf.max_entry_price);
             tr.appendChild(tdMaxEntry);
 
             // Column 9: Status Badge
