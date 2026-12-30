@@ -3,6 +3,12 @@
 *Note: Les entrées antérieures sont archivées dans [progress_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/progress_archive_202608.md)*
 
 ## Tâches Terminées
+- [x] [2026-12-30 23:00:00] - **Cartes performance Paper Trading (Réalisé / Total / Performance) ajoutées** : endpoint `GET /api/portfolio/performance` (FIFO Decimal sur `paper_transactions` depuis `2026-07-26T00:00:00+02:00`, + `SUM(paper_positions.pnl)`, base figée 2 400 €), 3 cartes dashboard, tests `tests/test_portfolio_performance.py` (`44 passed` ciblé, `869 passed, 1 skipped` suite hors DB/frontend).
+
+- [x] [2026-12-30 15:05:00] - **Purge DB prod Crypto/Bybit exécutée et vérifiée après déploiement du commit `3445bf4`** :
+  - `scripts/purge_crypto_legacy_data.py --confirm --force` : 2 configs crypto, 2 `live_prices`, 86 389 `live_candles_1m`, 1 ligne `paper_portfolio_balance` bybit supprimées ; `schema_version=6`.
+  - Vérification post-purge OK : aucune ligne crypto/Bybit, portefeuille `trading212` unique intact, 21 configs actions, tables conversion et `secured_balance` supprimées ; `git status` propre.
+
 
 - [x] [2026-12-30 14:45:00] - **Retrait définitif Crypto/Bybit et bascule mono-Trading 212** :
   - Suppression du code/connecteur Bybit, des tests/scripts/pipeline de conversion, des baselines et docs crypto ; `run_ingestor`, `engine.py`, `signal_executor.py`, `api.py`, `db_setup.py`, `reporting.py` et dashboard alignés Trading 212 uniquement (frais 0 %).

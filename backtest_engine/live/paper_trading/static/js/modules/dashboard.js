@@ -1,5 +1,6 @@
 import { 
-    getPortfolio, 
+    getPortfolio,
+    getPortfolioPerformance,
     getPositions, 
     getHeartbeat, 
     getKillSwitchStatus,
@@ -84,15 +85,73 @@ export const setupModalAccessibility = (modal, closeSelectors, firstFocusSelecto
     });
 };
 
+const setSignedCurrency = (elementId, value) => {
+    const el = document.getElementById(elementId);
+    if (!el) return;
+    el.textContent = formatCurrency(value);
+    el.classList.remove('positive', 'negative');
+    if (value > 0) el.classList.add('positive');
+    else if (value < 0) el.classList.add('negative');
+};
+
+const setSignedPercent = (elementId, value) => {
+    const el = document.getElementById(elementId);
+    if (!el) return;
+    const formatted = new Intl.NumberFormat('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+    }).format(Math.abs(value));
+    el.textContent = `${value > 0 ? '+' : value < 0 ? '-' : ''}${formatted}%`;
+    el.classList.remove('positive', 'negative');
+    if (value > 0) el.classList.add('positive');
+    else if (value < 0) el.classList.add('negative');
+};
+
+const renderPortfolioPerformance = (performance) => {
+    if (!performance) return;
+    const realized = Number(performance.realized_pnl) || 0;
+    const open = Number(performance.open_pnl) || 0;
+    const total = Number(performance.total_pnl) || 0;
+    const pct = Number(performance.performance_pct) || 0;
+
+    setSignedCurrency('kpi-t212-realized-pnl', realized);
+    setSignedCurrency('kpi-t212-total-pnl', total);
+    setSignedPercent('kpi-t212-performance', pct);
+
+    const totalDetail = document.getElementById('kpi-t212-total-pnl-detail');
+    if (totalDetail) {
+        totalDetail.textContent = `Realized ${formatCurrency(realized)} / Open ${formatCurrency(open)}`;
+    }
+    const perfDetail = document.getElementById('kpi-t212-performance-detail');
+    if (perfDetail) {
+        const since = typeof performance.reference_since === 'string'
+            ? performance.reference_since.slice(0, 10)
+            : '';
+        const base = formatCurrency(Number(performance.reference_capital) || 0);
+        perfDetail.textContent = `Since ${since} — base ${base}`;
+    }
+};
+
 export const fetchPortfolio = async () => {
     try {
-        const data = await getPortfolio();
+        const [data, performance] = await Promise.all([
+            getPortfolio(),
+            getPortfolioPerformance().catch((perfErr) => {
+                console.error('Error fetching portfolio performance', perfErr);
+                return null;
+            })
+        ]);
         
         // Stocks (Trading 212)
         const t212 = data.trading212 || { total_nav: 0, cash_balance: 0, allocated_balance: 0 };
-        document.getElementById('kpi-t212-nav').textContent = formatCurrency(t212.total_nav);
-        document.getElementById('kpi-t212-cash').textContent = formatCurrency(t212.cash_balance);
-        document.getElementById('kpi-t212-allocated').textContent = formatCurrency(t212.allocated_balance);
+        const navEl = document.getElementById('kpi-t212-nav');
+        const cashEl = document.getElementById('kpi-t212-cash');
+        const allocatedEl = document.getElementById('kpi-t212-allocated');
+        if (navEl) navEl.textContent = formatCurrency(t212.total_nav);
+        if (cashEl) cashEl.textContent = formatCurrency(t212.cash_balance);
+        if (allocatedEl) allocatedEl.textContent = formatCurrency(t212.allocated_balance);
+
+        renderPortfolioPerformance(performance);
     } catch (e) { console.error('Error rendering portfolio', e); }
 };
 

@@ -470,6 +470,16 @@ h1, h2, h3, h4 {
     transition: color 0.5s ease;
 }
 
+.kpi-subtitle {
+    color: var(--text-light);
+    font-size: 0.75rem;
+    line-height: 1.3;
+}
+
+.kpi-card-wide {
+    grid-column: 1 / -1;
+}
+
 /* Active Asset Analysis & Charts */
 .chart-section-container {
     padding: 1.5rem;

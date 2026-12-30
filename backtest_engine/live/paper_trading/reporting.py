@@ -25,6 +25,12 @@ ACTION_SELL = "SELL"
 
 T212_FEE_RATE = Decimal("0.0000")
 
+# Référence de performance du paper trading actuel : remise à zéro Phase 2
+# (8 buckets actifs × 300 €). Ces valeurs sont volontairement figées pour que
+# l'activation/désactivation ultérieure de configurations ne réécrive pas le passé.
+PERFORMANCE_REFERENCE_SINCE = datetime.fromisoformat("2026-07-26T00:00:00+02:00")
+PERFORMANCE_REFERENCE_CAPITAL = Decimal("2400")
+
 _PCT_QUANT = Decimal("0.0001")
 _PRICE_QUANT = Decimal("0.000001")
 
@@ -141,6 +147,26 @@ class Drawdown:
     max_pct: Decimal
     peak: Decimal
     trough: Decimal
+
+
+@dataclass(frozen=True)
+class PortfolioPerformance:
+    """Performance stratégie paper sur la période de référence courante.
+
+    Le PnL réalisé provient exclusivement de l'appariement FIFO des transactions
+    paper ; le PnL latent est la somme des ``paper_positions.pnl``. Le cash T212
+    synchronisé n'entre pas dans ce calcul afin de ne pas polluer la performance
+    avec les positions de suivi/micro-positions du broker.
+    """
+
+    reference_since: datetime
+    reference_capital: Decimal
+    realized_pnl: Decimal
+    open_pnl: Decimal
+    total_pnl: Decimal
+    performance_pct: Decimal
+    closed_trades_count: int
+    orphan_sells_count: int
 
 
 def pair_trades_fifo(
@@ -290,6 +316,58 @@ def compute_kpis(
         trades_under_2h=sum(1 for h in holdings if h < timedelta(hours=2)),
         trades_under_1day=sum(1 for h in holdings if h < timedelta(days=1)),
         turnover=_q(turnover),
+    )
+
+
+def compute_portfolio_performance(
+    transactions: Sequence[Transaction],
+    open_pnl: Decimal,
+    reference_capital: Decimal = PERFORMANCE_REFERENCE_CAPITAL,
+    reference_since: datetime = PERFORMANCE_REFERENCE_SINCE,
+    fee_rate: Decimal = T212_FEE_RATE,
+) -> PortfolioPerformance:
+    """Calcule réalisé, latent, total et performance depuis la référence.
+
+    Args:
+        transactions: transactions brutes ``paper_transactions`` (tout l'historique).
+        open_pnl: somme des ``paper_positions.pnl``.
+        reference_capital: capital de référence strictement positif.
+        reference_since: borne inclusive de début de période de performance.
+        fee_rate: taux de commission appliqué aux deux jambes.
+
+    Raises:
+        ValueError: si ``reference_capital`` est nul ou négatif.
+
+    Returns:
+        Les montants arrondis et la performance en points de pourcentage.
+    """
+    if not isinstance(reference_capital, Decimal):
+        reference_capital = Decimal(str(reference_capital))
+    if reference_capital <= Decimal("0"):
+        raise ValueError("reference_capital must be strictly positive")
+    if not isinstance(open_pnl, Decimal):
+        open_pnl = Decimal(str(open_pnl))
+
+    filtered = [tx for tx in transactions if tx.timestamp >= reference_since]
+    pairing = pair_trades_fifo(filtered, fee_rate=fee_rate)
+    kpis = compute_kpis(pairing.trades, fee_rate=fee_rate)
+
+    realized = kpis.net_pnl
+    open_pnl_q = _q(open_pnl)
+    total = _q(realized + open_pnl_q)
+    performance_pct = _q(
+        (total / reference_capital) * Decimal("100"),
+        _PCT_QUANT,
+    )
+    return PortfolioPerformance(
+        reference_since=reference_since,
+        reference_capital=reference_capital,
+        realized_pnl=realized,
+        open_pnl=open_pnl_q,
+        total_pnl=total,
+        performance_pct=performance_pct,
+        closed_trades_count=kpis.trades_count,
+        orphan_sells_count=len(pairing.orphans),
     )
 
 

@@ -194,8 +194,8 @@ const runPollingCycle = async () => {
             await fetchConfigs(true);
         }
         
-        // Refresh positions/portfolio if prices updated
-        if (changed.price) {
+        // Refresh positions/portfolio if prices or transactions updated
+        if (changed.price || changed.transactions) {
             await fetchPortfolio();
             await fetchPositions();
         }

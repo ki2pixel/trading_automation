@@ -3,6 +3,13 @@
 *Note: Les entrées antérieures sont archivées dans [activeContext_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/activeContext_archive_202608.md)*
 
 ## Focus Actuel
+- [2026-12-30 23:00:00] - **Performance stratégie paper exposée dans le dashboard** : `GET /api/portfolio/performance` calcule réalisé FIFO (`reporting.compute_portfolio_performance`, Decimal) + latent (`SUM(paper_positions.pnl)`), performance sur base figée 2 400 € depuis `2026-07-26T00:00:00+02:00` ; 3 cartes ajoutées (Realized PnL, Total PnL, Performance) ; rafraîchissement aussi sur changement de transactions. Tests : `tests/test_portfolio_performance.py`.
+
+- [2026-12-30 15:05:00] - **Purge DB prod exécutée et vérifiée post-déploiement (commit `3445bf4`)** :
+  - Commande exécutée : `python scripts/purge_crypto_legacy_data.py --confirm --force` — suppressions : 2 configs crypto, 2 lignes `live_prices`, 86 389 bougies `live_candles_1m`, 1 ligne `paper_portfolio_balance` (`bybit`) ; `schema_version=6` enregistrée.
+  - Vérification lecture seule post-purge : 0 ligne crypto/Bybit dans `paper_positions`, `paper_strategy_configs`, `paper_transactions`, `paper_evaluations`, `live_prices`, `live_candles_1m` ; `paper_portfolio_balance` contient uniquement `trading212` (cash `1763.46`, allocated `1800`, NAV `3581.42`) ; 21 configs actions et 21 tickers live conservés ; tables `conversion_*` et colonne `secured_balance` absentes.
+  - `git status` propre ; commit `3445bf4` (`refactor!: Remove Bybit and crypto integration`) poussé et déployé. Retrait Crypto/Bybit terminé.
+
 
 - [2026-12-30 14:45:00] - **Retrait définitif du portefeuille Crypto/Bybit et bascule mono-Trading 212 (code + purge locale faits, purge DB prod à exécuter après déploiement)** :
   - **Code** : suppression de `backtest_engine/live/bybit/` ; `run_ingestor.py` et `PaperTradingEngine` limités à Trading 212 ; `SignalExecutor`/`api.py`/`db_setup.py`/`reporting.py` mono-source `trading212` avec commissions 0 % ; dashboard mono-portefeuille ; `configs/market_hours.json` (23 actions) ; `.env.template` purge des variables Bybit ; `AGENTS.md`, `.agents/skills/`, docs actives alignées.

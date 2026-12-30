@@ -2,6 +2,19 @@
 
 *Note: Les entrées antérieures sont archivées dans [decisionLog_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/decisionLog_archive_202608.md)*
 
+## [2026-12-30 23:00:00] - Performance paper calculée sur le ledger stratégie, pas sur le NAV hybride T212
+- **Décision** : les cartes Réalisé / Total / Performance utilisent `paper_transactions` (FIFO Decimal depuis `2026-07-26T00:00:00+02:00`) et `SUM(paper_positions.pnl)`, avec `reference_capital = 2400 €` figé (8 buckets × 300 €).
+- **Justification** : avec `T212_PAPER_ROUTING_ENABLED=true`, `paper_cash_balance` est synchronisé sur `cash.availableToTrade` T212 et les micro-positions/reliquats de suivi ne figurent pas dans `paper_positions` ; `total_nav` est donc hybride et ne doit pas servir de base à `NAV - 5000`.
+- **Alternative écartée** : utiliser `investments.realizedProfitLoss` / `unrealizedProfitLoss` T212 (pollué par les positions de suivi, réservé à une future vue « compte T212 »).
+- **Implémentation** : `reporting.compute_portfolio_performance`, `GET /api/portfolio/performance`, `fetchPortfolio`/`renderPortfolioPerformance`, tests `tests/test_portfolio_performance.py`.
+
+## [2026-12-30 15:05:00] - Purge DB Crypto/Bybit exécutée en production et vérifiée
+
+- **Contexte** : code T212-only déployé (commit `3445bf4`), variables `BYBIT_*` retirées de Render et du `.env`.
+- **Exécution** : `python scripts/purge_crypto_legacy_data.py --confirm --force` — suppression de 2 configs crypto inactives, 2 prix live Bybit, 86 389 bougies crypto et de la ligne `paper_portfolio_balance` `bybit` (blocage résiduel attendu : capital papier historique `10000`, `allocated_balance=0`) ; enregistrement `schema_version=6`.
+- **Vérification post-purge** : 0 occurrence crypto/Bybit dans les tables ciblées ; portefeuille unique `trading212` conservé ; 21 configs actions et 21 tickers live actions intacts ; tables de conversion et colonne `secured_balance` absentes.
+- **Conclusion** : retrait Crypto/Bybit terminé et vérifié ; aucun blocage restant.
+
 ## [2026-12-30 14:45:00] - Retrait définitif du portefeuille Crypto (Bybit EU USDC) et bascule mono-Trading 212
 
 1. **Option A — suppression définitive** : retrait du connecteur Bybit, du pipeline de conversion USDC→EUR, des tests/scripts/baselines crypto et des docs actives crypto. Aucun flag de réactivation ni code mort conservé.

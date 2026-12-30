@@ -17,6 +17,14 @@ from fastapi.responses import StreamingResponse, RedirectResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, model_validator, Field
 from typing import Any
 
+from backtest_engine.live.paper_trading.reporting import (
+    PERFORMANCE_REFERENCE_CAPITAL,
+    PERFORMANCE_REFERENCE_SINCE,
+    T212_FEE_RATE,
+    Transaction,
+    compute_portfolio_performance,
+)
+
 router = APIRouter(prefix="/api")
 
 
@@ -193,6 +201,62 @@ async def get_portfolio():
         raise
     except asyncpg.PostgresError as e:
         logger.exception("[API] Database error fetching portfolio")
+        raise
+
+
+@router.get("/portfolio/performance")
+async def get_portfolio_performance():
+    """Performance stratégie paper : réalisé FIFO + latent, base 2 400 € figée."""
+    pool = await _get_pool()
+    try:
+        async with pool.acquire() as conn:
+            tx_rows = await conn.fetch(
+                "SELECT timestamp, asset, strategy_name, action, qty, price, total_value "
+                "FROM paper_transactions "
+                "WHERE timestamp >= $1 "
+                "ORDER BY timestamp ASC, id ASC",
+                PERFORMANCE_REFERENCE_SINCE,
+            )
+            open_row = await conn.fetchrow(
+                "SELECT COALESCE(SUM(pnl), 0) AS open_pnl FROM paper_positions"
+            )
+
+        transactions = [
+            Transaction(
+                timestamp=r["timestamp"],
+                asset=r["asset"],
+                strategy_name=r["strategy_name"],
+                action=r["action"],
+                qty=Decimal(str(r["qty"])),
+                price=Decimal(str(r["price"])),
+                total_value=Decimal(str(r["total_value"])),
+            )
+            for r in tx_rows
+        ]
+        raw_open_pnl = open_row["open_pnl"] if open_row is not None else 0
+        open_pnl = Decimal(str(raw_open_pnl if raw_open_pnl is not None else 0))
+        performance = await asyncio.to_thread(
+            compute_portfolio_performance,
+            transactions,
+            open_pnl,
+            reference_capital=PERFORMANCE_REFERENCE_CAPITAL,
+            reference_since=PERFORMANCE_REFERENCE_SINCE,
+            fee_rate=T212_FEE_RATE,
+        )
+        return {
+            "reference_since": performance.reference_since.isoformat(),
+            "reference_capital": float(performance.reference_capital),
+            "realized_pnl": float(performance.realized_pnl),
+            "open_pnl": float(performance.open_pnl),
+            "total_pnl": float(performance.total_pnl),
+            "performance_pct": float(performance.performance_pct),
+            "closed_trades_count": performance.closed_trades_count,
+            "orphan_sells_count": performance.orphan_sells_count,
+        }
+    except HTTPException:
+        raise
+    except asyncpg.PostgresError:
+        logger.exception("[API] Database error fetching portfolio performance")
         raise
 
 

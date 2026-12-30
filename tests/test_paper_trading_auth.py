@@ -68,6 +68,11 @@ def test_protected_api_endpoints_return_401():
     assert response.status_code == 401
     assert response.json() == {"detail": "Unauthorized"}
 
+    # portfolio performance endpoint
+    response = client.get("/api/portfolio/performance", follow_redirects=False)
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Unauthorized"}
+
 @patch.dict(os.environ, {"PAPER_TRADER_USER": "test_user", "PAPER_TRADER_PASSWORD": "test_password"})
 def test_login_endpoint_incorrect_credentials():
     # Invalid password
