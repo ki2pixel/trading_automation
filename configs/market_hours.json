@@ -1,163 +1,385 @@
 {
   "ZEAL.CO": {
-    "exchange": "GETTEX",
-    "open": "08:00",
-    "close": "22:00",
+    "exchange": "XETRA",
+    "working_schedule_id": 54,
+    "open": "09:00",
+    "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "GMAB": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "NVO": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "SHL.DE": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "EVD.DE": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "SAP": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "FPE.DE": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "LOGI": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "NVS": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "AMS.MC": {
     "exchange": "BOLSA_DE_MADRID",
+    "working_schedule_id": 74,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Madrid"
+    "timezone": "Europe/Madrid",
+    "holidays": [
+      "2026-12-25",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-24": "14:00",
+      "2026-12-31": "14:00"
+    }
   },
   "dpwdeeur": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "teniteur": {
-    "exchange": "ITALIAN_STOCK_EXCHANGE",
-    "open": "09:00",
-    "close": "17:30",
+    "exchange": "GETTEX",
+    "working_schedule_id": 172,
+    "open": "07:30",
+    "close": "23:00",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Rome"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "akzanleur": {
     "exchange": "EURONEXT_AMSTERDAM",
+    "working_schedule_id": 57,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Amsterdam"
+    "timezone": "Europe/Amsterdam",
+    "holidays": [
+      "2026-12-25",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-24": "13:55",
+      "2026-12-31": "13:55"
+    }
   },
   "daideeur": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "mrkdeeur": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "vnadeeur": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "acfreur": {
     "exchange": "EURONEXT_PARIS",
+    "working_schedule_id": 76,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Paris"
+    "timezone": "Europe/Paris",
+    "holidays": [
+      "2026-12-25",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-24": "13:55",
+      "2026-12-31": "13:55"
+    }
   },
   "lxsdeeur": {
     "exchange": "XETRA",
+    "working_schedule_id": 54,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Berlin"
+    "timezone": "Europe/Berlin",
+    "holidays": [
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-31",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-30": "14:00"
+    }
   },
   "randnleur": {
     "exchange": "EURONEXT_AMSTERDAM",
+    "working_schedule_id": 57,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Amsterdam"
+    "timezone": "Europe/Amsterdam",
+    "holidays": [
+      "2026-12-25",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-24": "13:55",
+      "2026-12-31": "13:55"
+    }
   },
   "rifreur": {
     "exchange": "EURONEXT_PARIS",
+    "working_schedule_id": 76,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Paris"
+    "timezone": "Europe/Paris",
+    "holidays": [
+      "2026-12-25",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-24": "13:55",
+      "2026-12-31": "13:55"
+    }
   },
   "abibeeur": {
     "exchange": "EURONEXT_BRUSSELS",
+    "working_schedule_id": 72,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Brussels"
+    "timezone": "Europe/Brussels",
+    "holidays": [
+      "2026-12-25",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-24": "13:55",
+      "2026-12-31": "13:55"
+    }
   },
   "belgbeeur": {
     "exchange": "EURONEXT_BRUSSELS",
+    "working_schedule_id": 72,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Brussels"
+    "timezone": "Europe/Brussels",
+    "holidays": [
+      "2026-12-25",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-24": "13:55",
+      "2026-12-31": "13:55"
+    }
   },
   "cafreur": {
     "exchange": "EURONEXT_PARIS",
+    "working_schedule_id": 76,
     "open": "09:00",
     "close": "17:30",
     "tz_offset": "+01:00",
-    "timezone": "Europe/Paris"
+    "timezone": "Europe/Paris",
+    "holidays": [
+      "2026-12-25",
+      "2027-01-01"
+    ],
+    "early_closes": {
+      "2026-12-24": "13:55",
+      "2026-12-31": "13:55"
+    }
   }
 }

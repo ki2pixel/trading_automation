@@ -95,10 +95,12 @@ def _load_market_hours_config(repo_root: Path) -> dict[str, dict]:
 
 def _parse_tz_offset(tz_offset: str) -> int:
     """Parse a fixed timezone offset string like '+01:00' or '-05:00' into minutes."""
-    sign = 1 if tz_offset[0] == "+" else -1
-    hours = int(tz_offset[1:3])
-    minutes = int(tz_offset[4:6])
-    return sign * (hours * 60 + minutes)
+    from backtest_engine.live.utils import _parse_fixed_offset_minutes
+
+    offset_minutes = _parse_fixed_offset_minutes(tz_offset)
+    if offset_minutes is None:
+        raise ValueError(f"Invalid tz_offset format: {tz_offset!r}")
+    return offset_minutes
 
 
 def filter_market_hours(
@@ -108,39 +110,60 @@ def filter_market_hours(
 ) -> pd.DataFrame:
     """Keep only rows whose UTC timestamp falls within the exchange's local market hours.
 
-    The DataFrame is expected to have a UTC-naive DatetimeIndex.  Timestamps are
-    interpreted as UTC, shifted by the fixed offset declared in
-    ``configs/market_hours.json`` (no DST handling), and then compared against the
-    ``open``/``close`` local times for that symbol.
+    The DataFrame is expected to have a UTC-naive (or timezone-aware) DatetimeIndex.
+    When the symbol's entry in ``configs/market_hours.json`` defines an IANA
+    ``timezone``, timestamps are converted with DST awareness via ``ZoneInfo``;
+    otherwise the fixed ``tz_offset`` fallback is applied.
 
-    If the symbol is absent from the configuration the DataFrame is returned
-    unchanged.
+    If the symbol is absent from the configuration, the DataFrame is empty, or
+    ``open``/``close`` values are missing or malformed, ``data`` is returned unchanged.
     """
     if not isinstance(data.index, pd.DatetimeIndex):
         raise ValueError("Cannot filter market hours without a DatetimeIndex")
 
+    if data.empty:
+        return data
+
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    from backtest_engine.live.utils import _is_valid_hhmm, lookup_market_hours_config
+
     config = _load_market_hours_config(repo_root)
-    entry = config.get(symbol)
+    entry = lookup_market_hours_config(config, symbol)
     if entry is None:
         return data
 
     open_time = entry.get("open")
     close_time = entry.get("close")
-    tz_offset = entry.get("tz_offset")
-    if not open_time or not close_time or not tz_offset:
+    if not _is_valid_hhmm(open_time) or not _is_valid_hhmm(close_time):
         return data
 
-    offset_minutes = _parse_tz_offset(tz_offset)
+    if data.index.tz is None:
+        utc_index = data.index.tz_localize("UTC")
+    else:
+        utc_index = data.index.tz_convert("UTC")
 
-    # Localize as UTC then shift by the fixed offset to obtain local wall-clock time
-    utc_index = data.index.tz_localize("UTC")
-    local_index = utc_index + pd.Timedelta(minutes=offset_minutes)
+    local_index: pd.DatetimeIndex | None = None
+    timezone_name = entry.get("timezone")
+    if isinstance(timezone_name, str) and timezone_name:
+        try:
+            local_index = utc_index.tz_convert(ZoneInfo(timezone_name))
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            local_index = None
 
-    # Convert open/close strings to minutes-since-midnight for vector comparison
-    open_ts = pd.Timestamp(f"2000-01-01 {open_time}")
-    close_ts = pd.Timestamp(f"2000-01-01 {close_time}")
-    open_mins = open_ts.hour * 60 + open_ts.minute
-    close_mins = close_ts.hour * 60 + close_ts.minute
+    if local_index is None:
+        tz_offset = entry.get("tz_offset")
+        if not tz_offset:
+            return data
+        try:
+            offset_minutes = _parse_tz_offset(tz_offset)
+        except ValueError:
+            return data
+        local_index = utc_index + pd.Timedelta(minutes=offset_minutes)
+
+    open_mins = int(open_time[:2]) * 60 + int(open_time[3:5])
+    close_mins = int(close_time[:2]) * 60 + int(close_time[3:5])
+    if open_mins >= close_mins:
+        return data
 
     local_mins = local_index.hour * 60 + local_index.minute
     mask = (local_mins >= open_mins) & (local_mins <= close_mins)

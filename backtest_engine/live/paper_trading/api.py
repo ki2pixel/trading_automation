@@ -170,10 +170,13 @@ def load_market_hours():
 
 _market_hours = load_market_hours()
 
-from backtest_engine.live.utils import is_market_open as _utils_is_market_open
+from backtest_engine.live.utils import (
+    get_effective_market_hours as _utils_get_effective_market_hours,
+    is_market_open as _utils_is_market_open,
+)
 
 def is_market_open(asset: str) -> bool:
-    return _utils_is_market_open(asset, _market_hours)
+    return _utils_is_market_open(asset, _utils_get_effective_market_hours(_market_hours))
 
 
 # ─── Async API Endpoints (asyncpg) ───────────────────────────────────────────

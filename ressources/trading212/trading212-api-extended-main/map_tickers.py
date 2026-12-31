@@ -45,13 +45,13 @@ TARGET_ASSETS = {
         "t212_ticker_default": "SAPd_EQ"
     },
     "EVD.DE": {
-        "search_name": "Evotec",
-        "search_ticker": "EVT",
+        "search_name": "CTS Eventim",
+        "search_ticker": "EVD",
         "preferred_currency": "EUR",
-        "suffixes": ["EVTd_EQ", "_DE_EQ", "_GY_EQ"],
-        "description_local": "Evotec SE",
-        "isin_default": "DE0005664809",
-        "t212_ticker_default": "EVTd_EQ"
+        "suffixes": ["EVDd_EQ", "_DE_EQ", "_GY_EQ"],
+        "description_local": "CTS Eventim AG & Co. KGaA",
+        "isin_default": "DE0005470306",
+        "t212_ticker_default": "EVDd_EQ"
     },
     "GMAB": {
         "search_name": "Genmab",
@@ -153,13 +153,13 @@ TARGET_ASSETS = {
         "t212_ticker_default": "VNAd_EQ"
     },
     "rifreur": {
-        "search_name": "Pernod Ricard",
-        "search_ticker": "RI",
+        "search_name": "Rubis",
+        "search_ticker": "RUI",
         "preferred_currency": "EUR",
-        "suffixes": ["RIp_EQ", "_FR_EQ", "RI_FR_EQ", "RId_EQ"],
-        "description_local": "Pernod-Ricard SA",
-        "isin_default": "FR0000120693",
-        "t212_ticker_default": "RIp_EQ"
+        "suffixes": ["RUIp_EQ", "_FR_EQ", "RUI_FR_EQ", "RUId_EQ"],
+        "description_local": "Rubis SCA",
+        "isin_default": "FR0013269123",
+        "t212_ticker_default": "RUIp_EQ"
     },
     "belgbeeur": {
         "search_name": "Proximus",

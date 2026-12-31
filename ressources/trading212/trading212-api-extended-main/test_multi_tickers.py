@@ -18,19 +18,22 @@ Usage:
     # Ne pas vendre a la fin (garder les positions)
     python3 test_multi_tickers.py --no-cleanup
 
-HORAIRES DE MARCHE PAR TICKER (Bourses reelles Trading212):
-  GETTEX (07:30/08:00 - 22:00 CET, liquidite reduite en soiree):
-    - GE9d_EQ  (Genmab)          ISIN: DK0010272202
-    - 22Zd_EQ  (Zealand Pharma)  ISIN: DK0060257814
+HORAIRES DE MARCHE PAR TICKER (Bourses reelles Trading212, verifie via /equity/metadata/exchanges):
+  GETTEX (07:30 - 23:00 CET, 06:30 - 22:00 GMT hiver, liquidite reduite en soiree):
+    - TW10d_EQ (Tenaris)           ISIN: LU2598331598
 
-  DEUTSCHE BORSE XETRA (09:00 - 17:30 CET):
+  DEUTSCHE BORSE XETRA (09:00 - 17:30 CET, 08:00 - 16:30 GMT hiver):
+    - GE9d_EQ  (Genmab)            ISIN: DK0010272202
+    - TIMd_EQ  (Zeal Network)      ISIN: DE000ZEAL241
     - NOVCd_EQ (Novo Nordisk)      ISIN: DK0062498333
     - SHLd_EQ  (Siemens Health.)   ISIN: DE000SHL1006
     - EVDd_EQ  (CTS Eventim)       ISIN: DE0005470306
     - SAPd_EQ  (SAP)               ISIN: DE0007164600
     - FPEd_EQ  (Fuchs)             ISIN: DE000A3E5D56
-    - LOGNs_EQ (Logitech)          ISIN: CH0025751329
     - NOTd1_EQ (Novartis)          ISIN: CH0012005267
+
+  SIX SWISS EXCHANGE (09:00 - 17:30 CET, 08:00 - 16:30 GMT hiver):
+    - LOGNs_EQ (Logitech)          ISIN: CH0025751329
 
   BOLSA DE MADRID (09:00 - 17:30 CET):
     - AMSe_EQ  (Amadeus IT)        ISIN: ES0109067019

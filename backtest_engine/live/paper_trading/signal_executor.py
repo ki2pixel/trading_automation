@@ -13,7 +13,12 @@ import pandas as pd
 
 import psycopg2
 import requests
-from backtest_engine.live.utils import PeriodicGate, is_market_open, trim_process_heap
+from backtest_engine.live.utils import (
+    PeriodicGate,
+    is_market_open,
+    lookup_market_hours_config,
+    trim_process_heap,
+)
 from backtest_engine.live.paper_trading.exceptions import PortfolioUpdateError
 from backtest_engine.live.paper_trading.execution_guards import (
     resolve_max_entry_price,
@@ -231,16 +236,7 @@ class SignalExecutor:
         hours_config: Optional[Dict[str, Any]],
         asset: str,
     ) -> Optional[Dict[str, Any]]:
-        if not hours_config:
-            return None
-        config = hours_config.get(asset)
-        if config is not None:
-            return config
-        asset_lower = asset.lower()
-        for key, value in hours_config.items():
-            if str(key).lower() == asset_lower:
-                return value
-        return None
+        return lookup_market_hours_config(hours_config, asset)
 
     def _compute_calendar_lookback_minutes(
         self,

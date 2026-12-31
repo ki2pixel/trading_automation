@@ -6,7 +6,16 @@ import logging
 import threading
 from decimal import Decimal
 import requests
-from backtest_engine.live.utils import PeriodicGate, is_market_open
+from backtest_engine.live.utils import (
+    EXCHANGES_RETRY_INTERVAL_SECONDS,
+    EXCHANGES_SYNC_INTERVAL_SECONDS,
+    PeriodicGate,
+    get_effective_market_hours,
+    is_market_open,
+    load_exchanges_cache,
+    merge_market_hours_with_exchanges,
+    save_exchanges_cache,
+)
 
 logger = logging.getLogger("papertrader")
 
@@ -54,7 +63,8 @@ class PaperTradingEngine:
         self.market_hours_path = os.path.join(
             os.path.dirname(__file__), "../../../configs/market_hours.json"
         )
-        self.market_hours = self._load_market_hours()
+        self._base_market_hours = self._load_market_hours()
+        self.market_hours = get_effective_market_hours(self._base_market_hours)
         self._running = False
         self._cycle_lock = threading.Lock()
         self._skipped_cycles = 0  # O1-FIX
@@ -63,6 +73,9 @@ class PaperTradingEngine:
         self._warmup_lock = threading.Lock()
         self._t212_retry_gate = PeriodicGate(CLIENT_RETRY_INTERVAL_SECONDS)
         self._eval_purge_gate = PeriodicGate(EVAL_PURGE_INTERVAL_SECONDS)
+        self._exchanges_sync_gate = PeriodicGate(EXCHANGES_SYNC_INTERVAL_SECONDS)
+        self._exchanges_retry_gate = PeriodicGate(EXCHANGES_RETRY_INTERVAL_SECONDS)
+        self._exchanges_sync_lock = threading.Lock()
 
         # O3-FIX: Defer broker client init to _warmup_clients()
         self.t212_client = None
@@ -158,6 +171,61 @@ class PaperTradingEngine:
             logger.exception("[PaperTrader] Error getting current time")
         return is_market_open(asset, self.market_hours, current_time=current_time)
 
+    def _apply_market_hours(self, hours: dict) -> None:
+        """Atomically update engine and executor market-hours reference."""
+        self.market_hours = hours
+        self.executor.market_hours = hours
+
+    def _maybe_refresh_market_hours(self) -> None:
+        """Refresh T212 exchange holidays/early closes at most once per 24h.
+
+        Reads the shared disk cache if still fresh (< 24h); otherwise fetches
+        ``/equity/metadata/exchanges`` from Trading 212 and persists atomically.
+        On failure, retains current hours (static fallback) and retries in 1h.
+        """
+        if not self._exchanges_sync_gate.is_due() or not self._exchanges_retry_gate.is_due():
+            return
+        if self.t212_client is None:
+            return
+        if not self._exchanges_sync_lock.acquire(blocking=False):
+            return
+        try:
+            if not self._exchanges_sync_gate.is_due() or not self._exchanges_retry_gate.is_due():
+                return
+
+            fresh_cached = load_exchanges_cache(max_age_seconds=EXCHANGES_SYNC_INTERVAL_SECONDS)
+            if fresh_cached is not None:
+                self._apply_market_hours(
+                    merge_market_hours_with_exchanges(self._base_market_hours, fresh_cached)
+                )
+                self._exchanges_sync_gate.record()
+                self._exchanges_retry_gate.reset()
+                logger.info("[PaperTrader] Loaded fresh Trading 212 exchange calendar from local cache.")
+                return
+
+            exchanges = self.t212_client.get_exchanges()
+            if not isinstance(exchanges, list):
+                raise ValueError(f"Expected list from get_exchanges(), got {type(exchanges).__name__}")
+            save_exchanges_cache(exchanges)
+            self._apply_market_hours(
+                merge_market_hours_with_exchanges(self._base_market_hours, exchanges)
+            )
+            self._exchanges_sync_gate.record()
+            self._exchanges_retry_gate.reset()
+            logger.info(
+                "[PaperTrader] Synced %d Trading 212 exchange schedules into local cache.",
+                len(exchanges),
+            )
+        except (requests.exceptions.RequestException, ValueError, KeyError, TypeError, OSError) as exc:
+            self._exchanges_retry_gate.record()
+            logger.warning(
+                "[PaperTrader] Failed to sync Trading 212 exchange calendar; keeping fallback (retry in %.0fs): %s",
+                EXCHANGES_RETRY_INTERVAL_SECONDS,
+                exc,
+            )
+        finally:
+            self._exchanges_sync_lock.release()
+
     def _commit_with_periodic_eval_purge(self, conn) -> None:
         """Purge expired evaluations at most once per hour and commit the transaction."""
         eval_purged = self._eval_purge_gate.is_due()
@@ -172,6 +240,7 @@ class PaperTradingEngine:
         # O3-FIX: Deferred broker client initialization on first cycle
         if not self._clients_warmed_up:
             self._warmup_clients()
+        self._maybe_refresh_market_hours()
 
         if not self._cycle_lock.acquire(blocking=False):
             self._skipped_cycles += 1
@@ -277,6 +346,7 @@ class PaperTradingEngine:
         """Phase 3: Strategy evaluation cycle (no NAV update)."""
         if not self._clients_warmed_up:
             self._warmup_clients()
+        self._maybe_refresh_market_hours()
         from backtest_engine.live.connection import get_db_connection
         with get_db_connection() as conn:
             self.executor.evaluate_and_execute_strategies(conn)

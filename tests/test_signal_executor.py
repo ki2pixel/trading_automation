@@ -526,7 +526,7 @@ class TestWarmupAndCalendarLookback:
         assert lookback == 15 * 1440
 
     def test_calendar_lookback_gettex_zeal(self):
-        # Given: GETTEX trades 08:00-22:00 (840 minutes)
+        # Given: synthetic 08:00-22:00 (840 minutes) session
         market_hours = {"ZEAL.CO": {"open": "08:00", "close": "22:00"}}
 
         # When: converting 50 hours of bars
@@ -535,6 +535,18 @@ class TestWarmupAndCalendarLookback:
         )
 
         # Then: 4 trading days -> 8 calendar days
+        assert lookback == 8 * 1440
+
+    def test_calendar_lookback_gettex_teniteur(self):
+        # Given: Gettex trades 07:30-23:00 (930 minutes)
+        market_hours = {"teniteur": {"exchange": "GETTEX", "open": "07:30", "close": "23:00"}}
+
+        # When: converting 50 hours of bars
+        lookback = SignalExecutor()._compute_calendar_lookback_minutes(
+            60, 50, "teniteur", market_hours
+        )
+
+        # Then: ceil(3000 / 930) = 4 trading days -> 8 calendar days
         assert lookback == 8 * 1440
 
     def test_calendar_lookback_unknown_asset_uses_480_fallback(self):

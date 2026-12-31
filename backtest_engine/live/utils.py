@@ -1,13 +1,16 @@
 import ctypes
 import ctypes.util
+import fcntl
 import os
 import json
 import time
 import threading
 import logging
-from datetime import datetime
+from collections import Counter
+from datetime import date, datetime, timedelta
 import datetime as dt
-from typing import Any, Callable, Hashable
+from typing import Any, Callable, Dict, Hashable, List, Mapping, Optional, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 logger = logging.getLogger("papertrader")
 
@@ -21,7 +24,7 @@ T212_STATIC_MAPPING = {
     "GMAB": "GE9d_EQ",                 # Genmab (Xetra, EUR)
     "FPE.DE": "FPEd_EQ",               # Fuchs (Xetra, EUR)
     "dpwdeeur": "DPWd_EQ",             # DHL Group / Deutsche Post (Xetra, EUR)
-    "teniteur": "TW10d_EQ",             # Tenaris (Xetra, EUR)
+    "teniteur": "TW10d_EQ",             # Tenaris (Gettex, EUR)
     "akzanleur": "AKZAa_EQ",           # Akzo Nobel (Amsterdam, EUR)
     "daideeur": "DAId_EQ",             # Mercedes-Benz Group / Daimler (Xetra, EUR)
     "SAP": "SAPd_EQ",                  # SAP (Xetra, EUR)
@@ -40,16 +43,16 @@ T212_STATIC_MAPPING = {
 
 # Ticker Mapping: Trading 212 -> MarketFlow format (EXCHANGE:SYMBOL)
 TICKER_MAPPING = {
-    "ZEAL.CO": "FWB:TIMA",  # Zeal Network
-    "NVO": "NYSE:NVO",
+    "ZEAL.CO": "FWB:TIMA",  # Zeal Network (Xetra execution: TIMd_EQ)
+    "NVO": "XETR:NOV",      # Novo Nordisk (Xetra execution: NOVCd_EQ)
     "EVD.DE": "FWB:EVD",
-    "GMAB": "NASDAQ:GMAB",
+    "GMAB": "XETR:GE9",     # Genmab (Xetra execution: GE9d_EQ)
     "FPE.DE": "FWB:FPE",
     "SAP": "FWB:SAP",
-    "NVS": "NYSE:NVS",
+    "NVS": "XETR:NOT",      # Novartis (Xetra execution: NOTd1_EQ)
     "AMS.MC": "BME:AMS",
     "dpwdeeur": "FWB:DPW",
-    "teniteur": "MIL:TEN",
+    "teniteur": "GETTEX:TW10",  # Tenaris (Gettex execution: TW10d_EQ)
     "akzanleur": "EURONEXT:AKZA",
     "daideeur": "FWB:MBG",
     "mrkdeeur": "FWB:MRK",
@@ -57,74 +60,430 @@ TICKER_MAPPING = {
     "acfreur": "EURONEXT:AC",
     "lxsdeeur": "FWB:LXS",
     "randnleur": "EURONEXT:RAND",
-    "rifreur": "EURONEXT:RI",
+    "rifreur": "EURONEXT:RUI",  # Rubis (aligned with T212 RUIp_EQ)
     "abibeeur": "EURONEXT:ABI",
     "belgbeeur": "EURONEXT:PROX", # Proximus
     "cafreur": "EURONEXT:CA"
 }
 
-_market_hours_cache = None
+_market_hours_cache: Optional[Dict[str, Any]] = None
 
-def load_market_hours() -> dict:
-    path = os.path.join(os.path.dirname(__file__), "../../configs/market_hours.json")
-    try:
-        with open(path, 'r') as f:
-            return json.load(f)
-    except Exception as e:
-        print(f"[utils] Error loading market hours from {path}: {e}")
+EXCHANGES_CACHE_PATH_ENV = "T212_EXCHANGES_CACHE_PATH"
+DEFAULT_EXCHANGES_CACHE_PATH = "/tmp/t212_exchanges_cache.json"
+EXCHANGES_SYNC_INTERVAL_SECONDS = 86400.0
+EXCHANGES_RETRY_INTERVAL_SECONDS = 3600.0
+
+_effective_hours_lock = threading.Lock()
+_effective_hours_memo: Dict[str, Tuple[float, Mapping[str, Any], Dict[str, Any]]] = {}
+
+
+def resolve_exchanges_cache_path(cache_path: Optional[str] = None) -> str:
+    """Return the exchanges cache file path (explicit arg, env var, or default)."""
+    if cache_path:
+        return cache_path
+    env_path = os.getenv(EXCHANGES_CACHE_PATH_ENV)
+    if env_path and env_path.strip():
+        return env_path.strip()
+    return DEFAULT_EXCHANGES_CACHE_PATH
+
+
+def extract_schedule_calendar(
+    exchanges: Any,
+    tz_by_schedule_id: Mapping[int, str],
+) -> Dict[int, Dict[str, Any]]:
+    """Extract regular hours, holidays, and early closes from T212 ``/exchanges``.
+
+    Only ``OPEN`` and ``CLOSE`` regular-session events are processed.  Weekdays
+    within the returned ``[window_start, window_end]`` range without any event
+    are recorded as holidays.
+    """
+    if not isinstance(exchanges, list) or not tz_by_schedule_id:
         return {}
 
-def get_market_hours() -> dict:
+    calendars: Dict[int, Dict[str, Any]] = {}
+    for exchange in exchanges:
+        if not isinstance(exchange, Mapping):
+            continue
+        schedules = exchange.get("workingSchedules")
+        if not isinstance(schedules, list):
+            continue
+        for schedule in schedules:
+            if not isinstance(schedule, Mapping):
+                continue
+            ws_id = schedule.get("id")
+            if isinstance(ws_id, bool) or not isinstance(ws_id, int):
+                continue
+            tz_name = tz_by_schedule_id.get(ws_id)
+            if not tz_name:
+                continue
+            events = schedule.get("timeEvents")
+            if not isinstance(events, list) or not events:
+                continue
+            parsed = _parse_schedule_events(ws_id, tz_name, events)
+            if parsed is not None:
+                calendars[ws_id] = parsed
+    return calendars
+
+
+def _parse_schedule_events(
+    ws_id: int,
+    tz_name: str,
+    events: List[Any],
+) -> Optional[Dict[str, Any]]:
+    """Parse one working schedule's ``timeEvents`` into a local-tz calendar dict."""
+    try:
+        tz = ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        logger.warning("[utils] Unknown timezone '%s' for workingScheduleId=%s.", tz_name, ws_id)
+        return None
+
+    by_day: Dict[str, Dict[str, List[str]]] = {}
+    for event in events:
+        if not isinstance(event, Mapping):
+            continue
+        ev_type = event.get("type")
+        if ev_type not in ("OPEN", "CLOSE"):
+            continue
+        raw_date = event.get("date")
+        if not isinstance(raw_date, str) or not raw_date:
+            continue
+        try:
+            dt_utc = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+        except ValueError:
+            logger.warning("[utils] Skipping malformed T212 event date %r (ws=%s).", raw_date, ws_id)
+            continue
+        if dt_utc.tzinfo is None:
+            dt_utc = dt_utc.replace(tzinfo=dt.timezone.utc)
+        dt_local = dt_utc.astimezone(tz)
+        day_str = dt_local.date().isoformat()
+        hhmm = dt_local.strftime("%H:%M")
+        bucket = by_day.setdefault(day_str, {"OPEN": [], "CLOSE": []})
+        bucket[ev_type].append(hhmm)
+
+    opens = [t for day in by_day.values() for t in day["OPEN"]]
+    closes = [t for day in by_day.values() for t in day["CLOSE"]]
+    if not opens or not closes:
+        return None
+
+    all_days = sorted(by_day.keys())
+    window_start_str = all_days[0]
+    window_end_str = all_days[-1]
+    start_date = date.fromisoformat(window_start_str)
+    end_date = date.fromisoformat(window_end_str)
+
+    reg_open = Counter(opens).most_common(1)[0][0]
+    reg_close = Counter(closes).most_common(1)[0][0]
+
+    holidays: List[str] = []
+    cursor = start_date
+    while cursor <= end_date:
+        day_str = cursor.isoformat()
+        if cursor.weekday() < 5 and day_str not in by_day:
+            holidays.append(day_str)
+        cursor += timedelta(days=1)
+
+    early_closes: Dict[str, str] = {}
+    for day_str in all_days:
+        day_closes = by_day[day_str]["CLOSE"]
+        if not day_closes:
+            continue
+        last_close = max(day_closes)
+        if last_close != reg_close and _is_valid_hhmm(last_close):
+            early_closes[day_str] = last_close
+
+    return {
+        "open": reg_open,
+        "close": reg_close,
+        "day_count": len(by_day),
+        "holidays": holidays,
+        "early_closes": early_closes,
+        "window_start": window_start_str,
+        "window_end": window_end_str,
+    }
+
+
+def merge_market_hours_with_exchanges(
+    base_hours: Mapping[str, Any],
+    exchanges: Any,
+) -> Dict[str, Any]:
+    """Return a new market-hours dict overlaid with live T212 schedule calendars.
+
+    Preserves static holidays and early closes strictly outside each schedule's
+    live ``[window_start, window_end]`` range while treating the live window as
+    authoritative.  Regular ``open``/``close`` are updated only when at least 3
+    session days are present so a short/holiday slice cannot distort defaults.
+    """
+    tz_by_ws: Dict[int, str] = {}
+    for entry in base_hours.values():
+        if not isinstance(entry, Mapping):
+            continue
+        ws_id = entry.get("working_schedule_id")
+        tz_name = entry.get("timezone")
+        if not isinstance(ws_id, bool) and isinstance(ws_id, int) and isinstance(tz_name, str) and tz_name:
+            tz_by_ws.setdefault(ws_id, tz_name)
+
+    calendars = extract_schedule_calendar(exchanges, tz_by_ws)
+    merged: Dict[str, Any] = {}
+    for asset, entry in base_hours.items():
+        if not isinstance(entry, Mapping):
+            merged[asset] = entry
+            continue
+        copied = dict(entry)
+        ws_id = copied.get("working_schedule_id")
+        cal = calendars.get(ws_id) if (not isinstance(ws_id, bool) and isinstance(ws_id, int)) else None
+        if cal is None:
+            merged[asset] = copied
+            continue
+
+        win_start = cal["window_start"]
+        win_end = cal["window_end"]
+
+        if cal["day_count"] >= 3 and _is_valid_hhmm(cal["open"]) and _is_valid_hhmm(cal["close"]) and cal["open"] < cal["close"]:
+            copied["open"] = cal["open"]
+            copied["close"] = cal["close"]
+
+        static_holidays = copied.get("holidays")
+        kept_holidays = [
+            h for h in static_holidays
+            if isinstance(h, str) and (h < win_start or h > win_end)
+        ] if isinstance(static_holidays, (list, tuple, set, frozenset)) else []
+        copied["holidays"] = sorted(set(kept_holidays) | set(cal["holidays"]))
+
+        static_early = copied.get("early_closes")
+        new_early: Dict[str, str] = {
+            d: t for d, t in static_early.items()
+            if isinstance(d, str) and isinstance(t, str) and (d < win_start or d > win_end)
+        } if isinstance(static_early, Mapping) else {}
+        new_early.update(cal["early_closes"])
+        copied["early_closes"] = dict(sorted(new_early.items()))
+
+        merged[asset] = copied
+    return merged
+
+
+def save_exchanges_cache(
+    exchanges: List[Dict[str, Any]],
+    cache_path: Optional[str] = None,
+    fetched_at: Optional[datetime] = None,
+) -> str:
+    """Persist raw T212 ``/exchanges`` payload atomically with exclusive flock."""
+    if not isinstance(exchanges, list):
+        raise ValueError(f"exchanges payload must be a list, got {type(exchanges).__name__}")
+    target_path = resolve_exchanges_cache_path(cache_path)
+    parent = os.path.dirname(target_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    ts = fetched_at if fetched_at is not None else datetime.now(dt.timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    payload = {
+        "fetched_at_utc": ts.astimezone(dt.timezone.utc).isoformat(),
+        "exchanges": exchanges,
+    }
+    tmp_path = f"{target_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            json.dump(payload, f)
+            f.flush()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    os.replace(tmp_path, target_path)
+    return target_path
+
+
+def load_exchanges_cache(
+    cache_path: Optional[str] = None,
+    max_age_seconds: Optional[float] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Load cached T212 ``/exchanges`` payload, returning ``None`` if absent, stale, or invalid."""
+    target_path = resolve_exchanges_cache_path(cache_path)
+    try:
+        mtime = os.path.getmtime(target_path)
+    except OSError:
+        return None
+    if max_age_seconds is not None and (time.time() - mtime) >= max_age_seconds:
+        return None
+    try:
+        with open(target_path, "r", encoding="utf-8") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+            try:
+                payload = json.load(f)
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("[utils] Failed to read exchanges cache %s: %s", target_path, exc)
+        return None
+    if not isinstance(payload, Mapping):
+        logger.warning("[utils] Invalid exchanges cache root type in %s.", target_path)
+        return None
+    exchanges = payload.get("exchanges")
+    if not isinstance(exchanges, list):
+        logger.warning("[utils] Missing 'exchanges' list in cache %s.", target_path)
+        return None
+    return exchanges
+
+
+def get_effective_market_hours(
+    base_hours: Mapping[str, Any],
+    cache_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return ``base_hours`` overlaid with cached T212 exchanges, memoized by file mtime.
+
+    Never performs network I/O and falls back cleanly to ``base_hours`` when
+    the cache file does not exist or cannot be parsed.
+    """
+    target_path = resolve_exchanges_cache_path(cache_path)
+    try:
+        mtime = os.path.getmtime(target_path)
+    except OSError:
+        return dict(base_hours)
+
+    with _effective_hours_lock:
+        cached = _effective_hours_memo.get(target_path)
+        if cached is not None and cached[0] == mtime and cached[1] is base_hours:
+            return cached[2]
+
+    exchanges = load_exchanges_cache(target_path, max_age_seconds=None)
+    if exchanges is None:
+        return dict(base_hours)
+
+    merged = merge_market_hours_with_exchanges(base_hours, exchanges)
+    with _effective_hours_lock:
+        _effective_hours_memo[target_path] = (mtime, base_hours, merged)
+    return merged
+
+
+def load_market_hours() -> Dict[str, Any]:
+    path = os.path.join(os.path.dirname(__file__), "../../configs/market_hours.json")
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+        logger.exception("[utils] Error loading market hours from %s", path)
+        return {}
+
+
+def get_market_hours() -> Dict[str, Any]:
     global _market_hours_cache
     if _market_hours_cache is None:
         _market_hours_cache = load_market_hours()
     return _market_hours_cache
 
-def is_market_open(asset: str, market_hours: dict = None, current_time: datetime = None) -> bool:
-    """Check if the market is open for a given asset based on Mon-Fri and defined hours."""
+
+def lookup_market_hours_config(
+    market_hours: Optional[Mapping[str, Any]],
+    asset: str,
+) -> Optional[Dict[str, Any]]:
+    """Return the market-hours entry for ``asset`` using case-insensitive fallback."""
+    if not market_hours or not isinstance(asset, str) or not asset:
+        return None
+    config = market_hours.get(asset)
+    if config is not None:
+        return config
+    asset_lower = asset.lower()
+    for key, value in market_hours.items():
+        if str(key).lower() == asset_lower:
+            return value
+    return None
+
+
+def _is_valid_hhmm(value: Any) -> bool:
+    """Return True if ``value`` is a valid 24-hour ``HH:MM`` clock string."""
+    if not isinstance(value, str) or len(value) != 5 or value[2] != ":":
+        return False
+    hh_str, mm_str = value[:2], value[3:]
+    if not (hh_str.isdigit() and mm_str.isdigit()):
+        return False
+    return 0 <= int(hh_str) <= 23 and 0 <= int(mm_str) <= 59
+
+
+def _parse_fixed_offset_minutes(tz_offset_str: Any) -> Optional[int]:
+    """Parse a fixed offset string like ``'+01:00'`` or ``'-05:00'`` into minutes."""
+    if not isinstance(tz_offset_str, str) or len(tz_offset_str) != 6 or tz_offset_str[3] != ":":
+        return None
+    sign_char = tz_offset_str[0]
+    if sign_char not in ("+", "-"):
+        return None
+    hh_str, mm_str = tz_offset_str[1:3], tz_offset_str[4:6]
+    if not (hh_str.isdigit() and mm_str.isdigit()):
+        return None
+    hours_offset = int(hh_str)
+    mins_offset = int(mm_str)
+    if hours_offset > 23 or mins_offset > 59:
+        return None
+    sign = 1 if sign_char == "+" else -1
+    return sign * (hours_offset * 60 + mins_offset)
+
+
+def _to_local_time(utc_now: datetime, config: Mapping[str, Any]) -> datetime:
+    """Convert ``utc_now`` into the exchange's local wall-clock time (DST-aware)."""
+    if utc_now.tzinfo is None:
+        utc_now = utc_now.replace(tzinfo=dt.timezone.utc)
+    else:
+        utc_now = utc_now.astimezone(dt.timezone.utc)
+
+    timezone_name = config.get("timezone")
+    if isinstance(timezone_name, str) and timezone_name:
+        try:
+            return utc_now.astimezone(ZoneInfo(timezone_name))
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            logger.warning("[utils] Unknown timezone '%s'; falling back to fixed offset.", timezone_name)
+
+    offset_minutes = _parse_fixed_offset_minutes(config.get("tz_offset", "+00:00"))
+    if offset_minutes is not None:
+        return utc_now.astimezone(dt.timezone(dt.timedelta(minutes=offset_minutes)))
+    return utc_now
+
+
+def is_market_open(
+    asset: str,
+    market_hours: Optional[Dict[str, Any]] = None,
+    current_time: Optional[datetime] = None,
+) -> bool:
+    """Check whether the exchange is open for ``asset`` at ``current_time``.
+
+    Uses case-insensitive ticker lookup, DST-aware local timezone conversion,
+    optional ``holidays`` (list of ``YYYY-MM-DD``) and ``early_closes``
+    (mapping ``YYYY-MM-DD`` -> ``HH:MM``), and a half-open session window
+    ``[open, close)``.
+    """
     if market_hours is None:
         market_hours = get_market_hours()
 
-    if not market_hours or asset not in market_hours:
+    config = lookup_market_hours_config(market_hours, asset)
+    if config is None:
         return False
 
-    config = market_hours[asset]
-    timezone_name = config.get("timezone")
+    open_time = config.get("open")
+    close_time = config.get("close")
+    if not _is_valid_hhmm(open_time) or not _is_valid_hhmm(close_time):
+        return False
 
-    if current_time is not None:
-        utc_now = current_time
-    else:
-        utc_now = datetime.now(dt.timezone.utc)
+    utc_now = current_time if current_time is not None else datetime.now(dt.timezone.utc)
+    local_time = _to_local_time(utc_now, config)
 
-    local_time = None
-    if timezone_name:
-        try:
-            from zoneinfo import ZoneInfo
-            local_time = utc_now.astimezone(ZoneInfo(timezone_name))
-        except Exception:
-            try:
-                import pytz
-                local_time = utc_now.astimezone(pytz.timezone(timezone_name))
-            except Exception:
-                pass
-
-    if local_time is None:
-        tz_offset_str = config.get("tz_offset", "+00:00")
-        sign = 1 if tz_offset_str[0] == "+" else -1
-        try:
-            hours_offset = int(tz_offset_str[1:3])
-            mins_offset = int(tz_offset_str[4:6])
-            import pytz
-            local_time = utc_now.astimezone(pytz.FixedOffset(sign * (hours_offset * 60 + mins_offset)))
-        except Exception:
-            local_time = utc_now
-
-    # Check if it's weekend (Monday = 0, Sunday = 6)
+    # Weekend check (Monday = 0, Sunday = 6)
     if local_time.weekday() >= 5:
         return False
 
+    local_date_str = local_time.strftime("%Y-%m-%d")
+    holidays = config.get("holidays")
+    if isinstance(holidays, (list, tuple, set, frozenset)) and local_date_str in holidays:
+        return False
+
+    early_closes = config.get("early_closes")
+    if isinstance(early_closes, Mapping) and local_date_str in early_closes:
+        override_close = early_closes[local_date_str]
+        if not _is_valid_hhmm(override_close):
+            return False
+        close_time = override_close
+
+    if open_time >= close_time:
+        return False
+
     current_time_str = local_time.strftime("%H:%M")
-    return config["open"] <= current_time_str <= config["close"]
+    return open_time <= current_time_str < close_time
 
 
 class PeriodicGate:

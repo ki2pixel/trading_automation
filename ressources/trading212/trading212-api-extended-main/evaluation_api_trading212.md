@@ -166,9 +166,9 @@ Le tableau suivant présente la correspondance officielle entre les identifiants
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | `akzanleur` | Akzo Nobel NV | NL0013267909 | `AKZAa_EQ` | EUR | Euronext Amsterdam |
 | `dpwdeeur` | DHL Group | DE0005552004 | `DPWd_EQ` | EUR | Xetra |
-| `teniteur` | Tenaris SA | LU2598331598 | `TW10d_EQ` | EUR | Xetra |
+| `teniteur` | Tenaris SA | LU2598331598 | `TW10d_EQ` | EUR | Gettex |
 | `SAP` | SAP SE | DE0007164600 | `SAPd_EQ` | EUR | Xetra |
-| `EVD.DE` | Evotec SE | DE0005664809 | `EVTd_EQ` | EUR | Xetra |
+| `EVD.DE` | CTS Eventim AG & Co. KGaA | DE0005470306 | `EVDd_EQ` | EUR | Xetra |
 | `GMAB` | Genmab A/S | DK0010272202 | `GE9d_EQ` | EUR | Xetra (Dukascopy source en DKK) |
 | `randnleur` | Randstad NV | NL0000379121 | `RANDa_EQ` | EUR | Euronext Amsterdam |
 | `FPE.DE` | Fuchs SE | DE000A3E5D56 | `FPEd_EQ` | EUR | Xetra |
@@ -180,7 +180,7 @@ Le tableau suivant présente la correspondance officielle entre les identifiants
 | `acfreur` | Accor SA | FR0000120404 | `ACp_EQ` | EUR | Euronext Paris |
 | `mrkdeeur` | Merck KGaA | DE0006599905 | `MRKd_EQ` | EUR | Xetra |
 | `vnadeeur` | Vonovia SE | DE000A1ML7J1 | `VNAd_EQ` | EUR | Xetra |
-| `rifreur` | Pernod-Ricard SA | FR0000120693 | `RIp_EQ` | EUR | Euronext Paris |
+| `rifreur` | Rubis SCA | FR0013269123 | `RUIp_EQ` | EUR | Euronext Paris |
 | `belgbeeur` | Proximus SADP | BE0003810273 | `PROX_BE_EQ` | EUR | Euronext Brussels |
 | `abibeeur` | Anheuser-Busch InBev SA/NV | BE0974293251 | `ABI_BE_EQ` | EUR | Euronext Brussels |
 | `lxsdeeur` | Lanxess AG | DE0005470405 | `LXSd_EQ` | EUR | Xetra |

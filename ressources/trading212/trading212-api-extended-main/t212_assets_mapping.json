@@ -33,9 +33,9 @@
   },
   {
     "local_id": "EVD.DE",
-    "real_name": "Evotec",
-    "isin": "DE0005664809",
-    "t212_ticker": "EVTd_EQ",
+    "real_name": "CTS Eventim",
+    "isin": "DE0005470306",
+    "t212_ticker": "EVDd_EQ",
     "currency": "EUR",
     "score": 23
   },
@@ -129,9 +129,9 @@
   },
   {
     "local_id": "rifreur",
-    "real_name": "Pernod Ricard",
-    "isin": "FR0000120693",
-    "t212_ticker": "RIp_EQ",
+    "real_name": "Rubis",
+    "isin": "FR0013269123",
+    "t212_ticker": "RUIp_EQ",
     "currency": "EUR",
     "score": 23
   },

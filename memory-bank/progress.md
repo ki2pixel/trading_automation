@@ -3,6 +3,12 @@
 *Note: Les entrées antérieures sont archivées dans [progress_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/progress_archive_202608.md)*
 
 ## Tâches Terminées
+- [x] [2026-12-31 14:31:00] - **Horaires Trading 212, DST, fériés et alignement MarketFlow vérifiés/corrigés** :
+  - Vérification API T212 Demo (`/equity/metadata/exchanges` & `/equity/metadata/instruments`, 17 324 instruments) : 21/21 actions EUR non éligibles 24/5 (`extendedHours: false`) ; `ZEAL.CO` (`ws=54`) -> `XETRA` `09:00–17:30`, `teniteur` (`ws=172`) -> `GETTEX` `07:30–23:00` ; `holidays`/`early_closes` `2026-12-14 → 2027-01-22` intégrés dans `configs/market_hours.json`.
+  - Correctifs code : `lookup_market_hours_config` + `is_market_open` (casse, DST `ZoneInfo`, `[open, close)`, fériés/clôtures anticipées) et synchro auto quotidienne cachée `/equity/metadata/exchanges` (`utils.py`, `client.py`, `engine.py`, `api.py`), `filter_market_hours` DST dans `backtest_engine/data.py`, délégation DRY dans `signal_executor.py`.
+  - Alignement mappings : `rifreur` (`RUIp_EQ` / `EURONEXT:RUI`) et `EVD.DE` (`EVDd_EQ` / `FWB:EVD`) dans `map_tickers.py`, `t212_assets_mapping.{json,csv}`, `evaluation_api_trading212.md`, `test_multi_tickers.py`.
+  - Clé RapidAPI régénérée (console Nokia PublicHub) et `TICKER_MAPPING` aligné en direct sur bougies 1m (`NVO -> XETR:NOV`, `GMAB -> XETR:GE9`, `NVS -> XETR:NOT`, `teniteur -> GETTEX:TW10`, `rifreur -> EURONEXT:RUI`).
+  - Tests : `tests/test_market_hours.py` enrichi (dont 18 cas de synchro/cache) + `test_calendar_lookback_gettex_teniteur` (`177 passed, 1 warning in 16.07s`, couverture `utils.py` 86 %). Modifications non commitées.
 - [x] [2026-12-30 23:30:00] - **Sélecteur de date de référence Performance Paper Trading** : `GET /api/portfolio/performance?since=YYYY-MM-DD` (validation ≥ 2026-07-26 et ≤ aujourd'hui, heure Europe/Paris), FIFO recalculé sur l'historique complet depuis la borne minimale avec filtrage des trades clôturés `exit_timestamp >= since`, champ `<input type="date">` persisté en `localStorage`. Suite de tests : `877 passed, 1 skipped`.
 - [x] [2026-12-30 23:00:00] - **Cartes performance Paper Trading (Réalisé / Total / Performance) ajoutées** : endpoint `GET /api/portfolio/performance` (FIFO Decimal sur `paper_transactions` depuis `2026-07-26T00:00:00+02:00`, + `SUM(paper_positions.pnl)`, base figée 2 400 €), 3 cartes dashboard, tests `tests/test_portfolio_performance.py` (`44 passed` ciblé, `869 passed, 1 skipped` suite hors DB/frontend).
 

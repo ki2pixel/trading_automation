@@ -41,6 +41,7 @@ class Trading212Client:
         # Min delays between calls in seconds
         self._endpoint_delays = {
             "/equity/metadata/instruments": 50.0,
+            "/equity/metadata/exchanges": 50.0,
             "/equity/positions": 1.0,
             "/equity/portfolio": 1.0,
             "/equity/account/summary": 5.0,
@@ -118,6 +119,11 @@ class Trading212Client:
     def get_instruments(self) -> List[Dict[str, Any]]:
         """Retrieves all available market instruments."""
         response = self._request("GET", "/equity/metadata/instruments")
+        return response.json()
+
+    def get_exchanges(self) -> List[Dict[str, Any]]:
+        """Retrieves all exchanges and their working-schedule time events."""
+        response = self._request("GET", "/equity/metadata/exchanges")
         return response.json()
 
     def get_positions(self) -> List[Dict[str, Any]]:
