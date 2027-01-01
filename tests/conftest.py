@@ -18,6 +18,7 @@ def clean_env():
     os.environ["T212_DEMO_API_SECRET"] = "test_secret"
     os.environ["T212_LIVE_API_SECRET"] = "live_secret"
     os.environ["T212_API_KEY_ID"] = "test_key"
+    os.environ["T212_PAPER_ROUTING_ENABLED"] = "false"
 
     from unittest.mock import patch
     async_redis_patch = patch('backtest_engine.live.connection.get_async_redis_client', return_value=None)

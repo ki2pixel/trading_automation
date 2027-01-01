@@ -295,14 +295,13 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 
 def _get_real_client_ip(request: Request) -> str:
-    """Extract the real client IP from X-Forwarded-For, falling back to request.client.host."""
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    x_real_ip = request.headers.get("X-Real-IP")
-    if x_real_ip:
-        return x_real_ip.strip()
-    return request.client.host if request.client else "unknown"
+    """Return the peer IP resolved by Uvicorn's trusted-proxy middleware.
+
+    Raw X-Forwarded-For / X-Real-IP headers are never trusted here: an attacker
+    controls the leftmost entries and could bypass rate limits or forge audit IPs.
+    Uvicorn rewrites request.client only for peers listed in FORWARDED_ALLOW_IPS.
+    """
+    return request.client.host if request.client and request.client.host else "unknown"
 
 
 _RATE_LIMIT_LUA_SCRIPT = """
@@ -360,6 +359,8 @@ class RedisRateLimiterMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
+        if len(path) > 1:
+            path = path.rstrip("/")
         if not path.startswith("/api/"):
             return await call_next(request)
 
@@ -369,16 +370,18 @@ class RedisRateLimiterMiddleware(BaseHTTPMiddleware):
 
         client_ip = _get_real_client_ip(request)
 
-        # Check per-path overrides first, then login special case, then defaults
+        # Bounded Redis key space: only known routes get their own counter.
+        # Arbitrary pre-auth paths share a single per-IP bucket so an attacker
+        # cannot create one Redis key per random URL.
         if path in self.PATH_RATE_LIMITS:
             limit, window = self.PATH_RATE_LIMITS[path]
-            key = f"rate_limit:{path}:{client_ip}"
+            key = f"rate_limit:path:{path}:{client_ip}"
         elif path == "/api/login":
             key = f"rate_limit:login:{client_ip}"
             limit = 5
             window = 300
         else:
-            key = f"rate_limit:{client_ip}:{path}"
+            key = f"rate_limit:ip:{client_ip}"
             limit = self.rate_limit
             window = self.window_seconds
 
@@ -487,11 +490,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Paper Trading Dashboard API", lifespan=lifespan)
 
 # Middlewares in Starlette LIFO order (last added = first executed):
-# Execution order: CORS → SecurityHeaders → Auth → CSRF
+# Execution order: CORS → SecurityHeaders → RateLimiter → Auth → CSRF
+# SecurityHeaders wraps RateLimiter so 429 responses receive security headers.
 app.add_middleware(CSRFMiddleware)               # 1st added → last executed
-app.add_middleware(CookieSessionAuthMiddleware)  # 2nd added → 3rd executed
-app.add_middleware(SecurityHeadersMiddleware)     # 3rd added → 2nd executed
-app.add_middleware(RedisRateLimiterMiddleware)    # 4th added
+app.add_middleware(CookieSessionAuthMiddleware)  # 2nd added → 4th executed
+app.add_middleware(RedisRateLimiterMiddleware)   # 3rd added → 3rd executed
+app.add_middleware(SecurityHeadersMiddleware)    # 4th added → 2nd executed
 
 
 # CORS must execute first — added last (LIFO)
@@ -566,7 +570,11 @@ def main():
 
     port = int(os.getenv("PORT", "8081")) # Different default port to not clash if run locally with ingestor
     host = os.getenv("HOST", "0.0.0.0")
-    forwarded_allow_ips = os.getenv("FORWARDED_ALLOW_IPS", "*")
+    forwarded_allow_ips = os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1,::1").strip()
+    if is_production and forwarded_allow_ips == "*":
+        raise ValueError(
+            "FORWARDED_ALLOW_IPS='*' is forbidden in production: configure trusted reverse-proxy IPs."
+        )
 
     print(f"[PaperTrader] Starting Paper Trading Web Server on {host}:{port}...")
     uvicorn.run(app, host=host, port=port, log_level="info",

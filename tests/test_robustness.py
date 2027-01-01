@@ -202,27 +202,36 @@ def test_trading212_client_order_capping(mock_request):
     client.get_positions = MagicMock(return_value=positions_payload)
     client._get_instrument_currency = MagicMock(return_value="EUR")
     client._request = MagicMock()
+    response_ok = MagicMock()
+    response_ok.content = b'{}'
+    response_ok.json.return_value = {
+        "id": 501,
+        "status": "FILLED",
+        "filledQuantity": 0.1,
+        "fillPrice": 10.0,
+    }
+    client._request.return_value = response_ok
 
     # Mock connection functions
     with patch("backtest_engine.live.connection.get_redis_client", return_value=None), \
          patch("backtest_engine.live.connection.get_db_connection", return_value=mock_conn):
 
-        # Case 1: Sell 5.7 units when holding 0.1 -> below T212 1.00 minimum, skip order
+        # Case 1: Sell 5.7 units when holding 0.1 -> capped to broker holdings, no hardcoded 1.00 residual
         res = client.place_market_order("AMSe_EQ", -5.7)
 
-        # Verify the order is skipped (position 0.1 < 1.00 minimum)
         assert res["status"] == "FILLED"
-        assert res["comment"] == "Skipped real order (position below 1.00 minimum)"
-        client._request.assert_not_called()
+        assert res["filled_quantity"] == pytest.approx(0.1)
+        assert client._request.call_count == 1
+        assert client._request.call_args.kwargs["json_data"]["quantity"] == pytest.approx(-0.1)
 
         # Reset mocks
         client._request.reset_mock()
 
-        # Case 2: Sell 5.7 units when holding 0.0 -> should skip the order
+        # Case 2: No broker position -> explicit SKIPPED, never a fake FILLED
         client.get_positions.return_value = []
         res = client.place_market_order("AMSe_EQ", -5.7)
-        assert res["status"] == "FILLED"
-        assert res["comment"] == "Skipped real order (0 held)"
+        assert res["status"] == "SKIPPED"
+        assert res["filled_quantity"] == 0.0
         client._request.assert_not_called()
 
 
@@ -283,13 +292,14 @@ def test_trading212_client_precision_mismatch(mock_request):
         # Place order with 6 decimal places (13.256739)
         res = client.place_market_order("VNAd_EQ", 13.256739)
 
-        assert res["status"] == "NEW"
+        assert res["status"] == "PENDING"
+        assert res["broker_status"] == "NEW"
         assert res["id"] == 12345
 
-        # Verify it was called twice: once with 13.256739, second with rounded 13.257
+        # Verify precision mismatch re-rounded DOWN (never up) and revalidated PTC
         assert len(calls) == 2
         assert calls[0][1]["json_data"]["quantity"] == 13.256739
-        assert calls[1][1]["json_data"]["quantity"] == 13.257
+        assert calls[1][1]["json_data"]["quantity"] == 13.256
 
 
 def test_stale_redis_price_resolution():

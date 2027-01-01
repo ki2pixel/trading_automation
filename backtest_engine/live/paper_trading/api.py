@@ -9,7 +9,7 @@ import time
 import hmac
 import hashlib
 import uuid
-from datetime import date, datetime, time as dt_time, timezone
+from datetime import date, datetime, time as dt_time, timezone, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 import asyncpg
@@ -668,6 +668,7 @@ async def get_kill_switch_state():
 @router.post("/control/panic")
 async def panic_close_all(request: Request):
     from backtest_engine.live.kill_switch import KillSwitchStateError, suspend_trading
+    from backtest_engine.live.paper_trading.runtime import get_runtime_engine
 
     try:
         kill_switch_status = await suspend_trading(
@@ -681,117 +682,172 @@ async def panic_close_all(request: Request):
             detail="Unable to synchronize the Kill Switch state. Trading remains suspended.",
         ) from exc
 
+    routing_enabled = os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true"
+
+    async def _invalidate_metrics(assets: list[str]) -> None:
+        keys = sorted({f"perf_metrics:{asset.lower()}" for asset in assets if asset})
+        if not keys:
+            return
+        try:
+            from backtest_engine.live.connection import get_async_redis_client
+            redis_client = get_async_redis_client()
+            if redis_client:
+                await asyncio.wait_for(redis_client.delete(*keys), timeout=1.0)
+        except Exception as exc:
+            logger.debug("[API] /panic: batch cache invalidation failed: %s", exc)
+
+    if routing_enabled:
+        engine = get_runtime_engine()
+        client = getattr(engine, "t212_client", None) if engine is not None else None
+        if client is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Trading remains suspended: routed panic liquidation requires an initialized Trading 212 client.",
+            )
+        resolver = getattr(getattr(engine, "executor", None), "t212_resolver", None)
+        if resolver is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Trading remains suspended: Trading 212 ticker resolver is unavailable.",
+            )
+        from backtest_engine.live.paper_trading.order_execution import execute_panic_liquidation
+        cycle_lock = getattr(engine, "_cycle_lock", None)
+
+        def _run_panic():
+            if cycle_lock is not None:
+                if not cycle_lock.acquire(timeout=30.0):
+                    return {
+                        "status": "failure",
+                        "stage": "cycle_lock",
+                        "error": "Evaluation cycle still active; panic liquidation not started",
+                        "closed_positions_count": 0,
+                        "closed_assets": [],
+                        "failed_positions": [],
+                    }
+                try:
+                    return execute_panic_liquidation(client, resolver)
+                finally:
+                    cycle_lock.release()
+            return execute_panic_liquidation(client, resolver)
+
+        result = await asyncio.to_thread(_run_panic)
+        await _invalidate_metrics(result.get("closed_assets", []))
+        result["kill_switch"] = kill_switch_status.as_dict()
+        if result.get("status") != "success":
+            return JSONResponse(status_code=502, content={"detail": "Panic liquidation incomplete", **result})
+        return result
+
+    # Paper-only mode: close paper positions atomically (no real broker orders expected).
     pool = await _get_pool()
     try:
         async with pool.acquire() as conn:
             async with conn.transaction():
-                # Q2-FIX: Prevent indefinite lock wait on FOR UPDATE
                 await conn.execute("SET LOCAL lock_timeout = '5000'")
-                # 1. Lock the balance row first (consistent with signal_executor lock ordering)
                 await conn.execute("SELECT 1 FROM paper_portfolio_balance WHERE source = 'trading212' FOR UPDATE")
 
-                # 2. Fetch positions with FOR UPDATE lock to prevent concurrent modifications
                 positions = await conn.fetch(
-                    "SELECT id, asset, strategy_name, qty, entry_price, current_price FROM paper_positions FOR UPDATE"
+                    "SELECT id, asset, strategy_name, timeframe, qty, entry_price, current_price "
+                    "FROM paper_positions FOR UPDATE"
                 )
                 if not positions:
                     return {"status": "success", "closed_positions_count": 0, "kill_switch": kill_switch_status.as_dict()}
 
-                # PT-10: Batch price lookup — single query instead of N+1 per position
                 assets_lower = [pos["asset"].lower() for pos in positions]
                 price_rows = await conn.fetch(
-                    "SELECT ticker, price FROM live_prices WHERE LOWER(ticker) = ANY($1::text[])",
+                    "SELECT ticker, price, updated_at FROM live_prices WHERE LOWER(ticker) = ANY($1::text[])",
                     assets_lower,
                 )
-                price_map = {r["ticker"].lower(): Decimal(str(r["price"])) for r in price_rows if r["price"] is not None}
+                now = datetime.now(timezone.utc)
+                price_map: dict[str, Decimal] = {}
+                for r in price_rows:
+                    if r["price"] is None:
+                        continue
+                    updated_at = r["updated_at"]
+                    if updated_at is None:
+                        continue
+                    if updated_at.tzinfo is None:
+                        updated_at = updated_at.replace(tzinfo=timezone.utc)
+                    if now - updated_at > timedelta(minutes=3):
+                        continue
+                    price_map[r["ticker"].lower()] = Decimal(str(r["price"]))
+
+                stale_assets = sorted({pos["asset"] for pos in positions if pos["asset"].lower() not in price_map})
+                if stale_assets:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Fresh live price required before panic close for: " + ", ".join(stale_assets),
+                    )
 
                 closed_count = 0
+                closed_assets: list[str] = []
                 for pos in positions:
                     pos_id = pos["id"]
                     asset = pos["asset"]
                     strategy_name = pos["strategy_name"]
+                    timeframe = pos["timeframe"]
                     qty = Decimal(str(pos["qty"]))
                     entry_price = Decimal(str(pos["entry_price"]))
-
-                    # Resolve price from batched lookup, fallback to position's stored price
-                    live_price = price_map.get(asset.lower(), Decimal(str(pos["current_price"])))
+                    live_price = price_map[asset.lower()]
 
                     actual_revenue = qty * live_price
-                    net_revenue = actual_revenue
-
                     total_entry_cost = qty * entry_price
-                    pnl = net_revenue - total_entry_cost
+                    pnl = actual_revenue - total_entry_cost
 
-                    # 3. Delete position using RETURNING to verify we actually deleted it
                     deleted_pos = await conn.fetchrow(
                         "DELETE FROM paper_positions WHERE id = $1 RETURNING id",
                         pos_id
                     )
                     if not deleted_pos:
-                        logger.warning(f"[PaperTrader] Position {pos_id} already closed/deleted by concurrent task. Skipping balance credit.")
+                        logger.warning("[PaperTrader] Position %s already closed/deleted by concurrent task. Skipping balance credit.", pos_id)
                         continue
 
-                    # 4. Update balance
                     await conn.execute(
                         "UPDATE paper_portfolio_balance "
                         "SET paper_cash_balance = paper_cash_balance + $1, "
                         "    allocated_balance = GREATEST(0, allocated_balance - $2), "
                         "    last_updated = CURRENT_TIMESTAMP "
                         "WHERE source = $3",
-                        net_revenue, qty * entry_price, 'trading212',
+                        actual_revenue, qty * entry_price, 'trading212',
                     )
 
-                    # Insert transaction
                     await conn.execute(
-                        "INSERT INTO paper_transactions (asset, strategy_name, action, qty, price, total_value, timestamp) "
-                        "VALUES ($1, $2, 'SELL', $3, $4, $5, CURRENT_TIMESTAMP)",
-                        asset, strategy_name, qty, live_price, net_revenue,
+                        "INSERT INTO paper_transactions (asset, strategy_name, action, qty, price, total_value, exit_reason, timestamp) "
+                        "VALUES ($1, $2, 'SELL', $3, $4, $5, 'PANIC_CLOSE', CURRENT_TIMESTAMP)",
+                        asset, strategy_name, qty, live_price, actual_revenue,
                     )
 
-                    # Log evaluation
                     details_json = json.dumps({
                         "qty": float(qty),
                         "entry_price": float(entry_price),
-                        "revenue": float(net_revenue),
+                        "revenue": float(actual_revenue),
                         "pnl": float(pnl),
                         "exit_reason": "PANIC_CLOSE",
                     })
                     await conn.execute(
                         "INSERT INTO paper_evaluations "
                         "(strategy_name, asset, timeframe, price, signal_type, signal_triggered, status, fail_reason, details, timestamp) "
-                        "VALUES ($1, $2, '1m', $3, 'EXIT', TRUE, 'EXECUTED', 'PANIC CLOSE ALL', $4::jsonb, CURRENT_TIMESTAMP)",
-                        strategy_name, asset, live_price, details_json,
+                        "VALUES ($1, $2, $3, $4, 'EXIT', TRUE, 'EXECUTED', 'PANIC CLOSE ALL', $5::jsonb, CURRENT_TIMESTAMP)",
+                        strategy_name, asset, timeframe, live_price, details_json,
                     )
 
-                    logger.warning(f"[PaperTrader] PANIC CLOSE: Sold {qty} units of {asset} @ {live_price} € (PnL: {pnl} €)")
+                    logger.warning("[PaperTrader] PANIC CLOSE: Sold %s units of %s @ %s € (PnL: %s €)", qty, asset, live_price, pnl)
                     closed_count += 1
+                    closed_assets.append(asset)
 
-            # Invalidate perf_metrics cache for all closed assets (best-effort, outside DB txn)
-            if closed_count > 0:
-                try:
-                    from backtest_engine.live.connection import get_async_redis_client
-                    redis_client = get_async_redis_client()
-                    if redis_client:
-                        closed_assets = [pos["asset"] for pos in positions]
-                        for asset in closed_assets:
-                            try:
-                                await asyncio.wait_for(
-                                    redis_client.delete(f"perf_metrics:{asset.lower()}"),
-                                    timeout=0.5,
-                                )
-                            except Exception as e:
-                                logger.debug("[API] /panic: cache invalidation failed for %s: %s", asset, e)
-                except Exception as e:
-                    logger.debug("[API] /panic: Redis unavailable for cache invalidation: %s", e)
+                await conn.execute(
+                    "UPDATE paper_portfolio_balance SET total_nav = paper_cash_balance, "
+                    "last_updated = CURRENT_TIMESTAMP WHERE source = 'trading212'"
+                )
 
-            return {
-                "status": "success",
-                "closed_positions_count": closed_count,
-                "kill_switch": kill_switch_status.as_dict(),
-            }
+        await _invalidate_metrics(closed_assets)
+        return {
+            "status": "success",
+            "closed_positions_count": closed_count,
+            "kill_switch": kill_switch_status.as_dict(),
+        }
     except HTTPException:
         raise
-    except asyncpg.PostgresError as e:
+    except asyncpg.PostgresError:
         logger.exception("[API] Database error executing panic close all")
         raise
 

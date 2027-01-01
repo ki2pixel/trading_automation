@@ -543,6 +543,38 @@ def init_db():
                     )
                 """)
 
+                # 2b. Durable broker-order intents (write-ahead journal for routed execution)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS paper_order_intents (
+                        id UUID PRIMARY KEY,
+                        source VARCHAR(50) NOT NULL DEFAULT 'trading212',
+                        asset VARCHAR(50) NOT NULL,
+                        broker_ticker VARCHAR(50) NOT NULL,
+                        strategy_name VARCHAR(100),
+                        timeframe VARCHAR(20),
+                        side VARCHAR(10) NOT NULL CHECK (side IN ('BUY', 'SELL')),
+                        requested_qty NUMERIC NOT NULL CHECK (requested_qty > 0),
+                        reserved_cash NUMERIC NOT NULL DEFAULT 0 CHECK (reserved_cash >= 0),
+                        status VARCHAR(30) NOT NULL DEFAULT 'RESERVED',
+                        broker_order_id VARCHAR(100),
+                        filled_qty NUMERIC NOT NULL DEFAULT 0 CHECK (filled_qty >= 0),
+                        applied_qty NUMERIC NOT NULL DEFAULT 0 CHECK (applied_qty >= 0),
+                        fill_price NUMERIC,
+                        exit_reason VARCHAR(255),
+                        error TEXT,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_paper_order_intents_status "
+                    "ON paper_order_intents (status, source, asset)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_paper_order_intents_asset "
+                    "ON paper_order_intents (source, asset, status)"
+                )
+
                 # 3. Create Transactions table
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS paper_transactions (
@@ -874,6 +906,13 @@ def init_db():
                         VALUES (5, 'Suppression de index redondant idx_live_candles_1m_ticker_ts_desc couvert par la cle primaire.')
                         ON CONFLICT (version) DO NOTHING;
                     """)
+
+                # Version 6: durable write-ahead journal for routed broker orders
+                cur.execute("""
+                    INSERT INTO schema_version (version, description)
+                    VALUES (6, 'Journal durable paper_order_intents pour execution broker reconciliee.')
+                    ON CONFLICT (version) DO NOTHING;
+                """)
 
                 # Reconcile allocated balance with actual paper_positions
                 reconcile_allocated_balances(conn)

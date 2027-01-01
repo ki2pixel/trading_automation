@@ -89,6 +89,11 @@ class PaperTradingEngine:
             market_hours=self.market_hours,
             is_market_open_func=lambda asset: self.is_market_open(asset)
         )
+        try:
+            from backtest_engine.live.paper_trading.runtime import set_runtime_engine
+            set_runtime_engine(self)
+        except Exception:
+            logger.debug("[PaperTrader] Runtime engine registry unavailable", exc_info=True)
 
     def _init_t212_client(self) -> None:
         """Initialize Trading 212 client atomically; never overwrite an active client."""
@@ -263,6 +268,8 @@ class PaperTradingEngine:
                 with get_db_connection() as conn:
                     # 1. Update NAV and active position prices
                     self.executor.update_portfolio_nav(conn)
+                    # 1b. Reconcile any routed orders whose broker outcome was pending/unknown
+                    self.executor.reconcile_pending_orders(conn)
                     # 2. Evaluate active strategies and execute signals
                     self.executor.evaluate_and_execute_strategies(conn)
                     # 3. Clean up old evaluations (Anti-Bloat, throttled to hourly)
@@ -334,23 +341,36 @@ class PaperTradingEngine:
 
     def _run_fast_cycle(self) -> None:
         """Phase 3: Fast NAV-only cycle (no strategy evaluation)."""
-        if not self._clients_warmed_up:
-            self._warmup_clients()
-        from backtest_engine.live.connection import get_db_connection
-        with get_db_connection() as conn:
-            self.executor.update_portfolio_nav(conn)
-            self._commit_with_periodic_eval_purge(conn)
-        logger.debug("[PaperTrader] Fast cycle (NAV) completed.")
+        if not self._cycle_lock.acquire(blocking=False):
+            logger.info("[PaperTrader] Evaluation cycle in progress; skipping overlapping fast NAV cycle.")
+            return
+        try:
+            if not self._clients_warmed_up:
+                self._warmup_clients()
+            from backtest_engine.live.connection import get_db_connection
+            with get_db_connection() as conn:
+                self.executor.update_portfolio_nav(conn)
+                self._commit_with_periodic_eval_purge(conn)
+            logger.debug("[PaperTrader] Fast cycle (NAV) completed.")
+        finally:
+            self._cycle_lock.release()
 
     def _run_evaluation_cycle(self) -> None:
         """Phase 3: Strategy evaluation cycle (no NAV update)."""
-        if not self._clients_warmed_up:
-            self._warmup_clients()
-        self._maybe_refresh_market_hours()
-        from backtest_engine.live.connection import get_db_connection
-        with get_db_connection() as conn:
-            self.executor.evaluate_and_execute_strategies(conn)
-        logger.debug("[PaperTrader] Eval cycle completed.")
+        if not self._cycle_lock.acquire(timeout=30.0):
+            logger.warning("[PaperTrader] Timed out waiting for cycle lock; skipping evaluation cycle.")
+            return
+        try:
+            if not self._clients_warmed_up:
+                self._warmup_clients()
+            self._maybe_refresh_market_hours()
+            from backtest_engine.live.connection import get_db_connection
+            with get_db_connection() as conn:
+                self.executor.reconcile_pending_orders(conn)
+                self.executor.evaluate_and_execute_strategies(conn)
+            logger.debug("[PaperTrader] Eval cycle completed.")
+        finally:
+            self._cycle_lock.release()
 
     def stop(self):
         self._running = False

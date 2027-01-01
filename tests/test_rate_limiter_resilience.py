@@ -57,7 +57,7 @@ def test_rate_limiter_uses_atomic_lua_when_eval_is_available() -> None:
     mock_redis.eval.assert_awaited_once_with(
         _RATE_LIMIT_LUA_SCRIPT,
         1,
-        "rate_limit:89.93.9.203:/api/status/heartbeat",
+        "rate_limit:ip:testclient",
         60,
     )
 
@@ -105,7 +105,7 @@ def test_rate_limiter_fallback_recovers_orphan_ttl_minus_one() -> None:
 
     # Then: TTL=-1 triggers EXPIRE recovery even though current_requests != 1
     assert response.status_code == 401
-    assert mock_redis.expired == [("rate_limit:testclient:/api/strategy-configs", 60)]
+    assert mock_redis.expired == [("rate_limit:ip:testclient", 60)]
 
 
 def test_rate_limiter_fails_open_on_redis_connection_error(caplog) -> None:

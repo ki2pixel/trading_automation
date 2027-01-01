@@ -260,6 +260,8 @@ class TestPaperTradingEngine:
             last_query = mock_cursor.execute.call_args[0][0]
             if "SELECT paper_cash_balance, total_nav FROM paper_portfolio_balance" in last_query:
                 return [10000.0, 10000.0] # 10k cash and nav
+            if "SELECT paper_cash_balance FROM paper_portfolio_balance" in last_query:
+                return [10000.0] # locked cash balance
             if "SELECT price, updated_at FROM live_prices" in last_query:
                 return (Decimal("10.0"), datetime.now(timezone.utc))
             if "INSERT INTO paper_positions" in last_query and "RETURNING id" in last_query:

@@ -5,8 +5,9 @@ import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from datetime import datetime, timedelta, timezone
+import threading
 from typing import Any, Optional, Union, Callable, Dict, Tuple
 import numpy as np
 import pandas as pd
@@ -112,6 +113,77 @@ class SignalExecutor:
         self._market_closed_log_gate = PeriodicGate(self._MARKET_CLOSED_LOG_INTERVAL_SECONDS)
         self._nav_heartbeat_gate = PeriodicGate(self._NAV_HEARTBEAT_INTERVAL_SECONDS)
         self._last_nav_snapshot: Optional[Decimal] = None
+        self._bootstrap_lock = threading.Lock()
+        self._bootstrap_inflight: set[str] = set()
+        self._order_service: Optional[Any] = None
+
+    @staticmethod
+    def _routing_enabled() -> bool:
+        return os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true"
+
+    @staticmethod
+    def _round_qty_down(value: Decimal, precision: int) -> Decimal:
+        """Round a positive quantity toward zero; never increase an order size."""
+        precision = int(precision)
+        if precision < 0:
+            raise ValueError("quantity_precision must be >= 0")
+        quantum = Decimal("1").scaleb(-precision)
+        return value.quantize(quantum, rounding=ROUND_DOWN)
+
+    @staticmethod
+    def _aggregate_asset_qty(active_positions: Dict[tuple, Any], asset: str) -> Decimal:
+        asset_lower = asset.lower()
+        total = Decimal("0")
+        for key, row in active_positions.items():
+            if key[0] == asset_lower:
+                total += Decimal(str(row[1]))
+        return total
+
+    def _get_order_service(self) -> Optional[Any]:
+        client = self.t212_client
+        if client is None:
+            return None
+        if self._order_service is None or self._order_service.client is not client:
+            from backtest_engine.live.paper_trading.order_execution import OrderExecutionService
+            self._order_service = OrderExecutionService(client)
+        return self._order_service
+
+    def reconcile_pending_orders(self, conn: Any) -> None:
+        """Resolve durable routed-order intents before evaluating new signals."""
+        if not self._routing_enabled():
+            return
+        service = self._get_order_service()
+        if service is None:
+            return
+        try:
+            service.reconcile_pending_intents(conn)
+        except Exception:
+            logger.exception("[PaperTrader] Pending order reconciliation failed")
+
+    def _schedule_targeted_bootstrap(self, asset: str) -> None:
+        """Run reactive bootstrap for one asset off the evaluation thread when routing is ON."""
+        if not self._routing_enabled():
+            return
+        bootstrapper = self.t212_bootstrapper
+        if bootstrapper is None:
+            return
+        asset_key = asset.lower()
+        with self._bootstrap_lock:
+            if asset_key in self._bootstrap_inflight:
+                return
+            self._bootstrap_inflight.add(asset_key)
+
+        def _run() -> None:
+            try:
+                logger.info("[PaperTrader] Triggering targeted reactive bootstrap for %s after EXIT.", asset)
+                bootstrapper.bootstrap(assets=[asset])
+            except Exception as exc:
+                logger.error("[PaperTrader] Targeted bootstrap failed for %s: %s", asset, exc)
+            finally:
+                with self._bootstrap_lock:
+                    self._bootstrap_inflight.discard(asset_key)
+
+        threading.Thread(target=_run, name=f"bootstrap-{asset_key}", daemon=True).start()
 
     @property
     def t212_client(self) -> Any:
@@ -427,6 +499,15 @@ class SignalExecutor:
 
             with conn.cursor() as cur:
                 cash_updated = False
+                # Lock the balance row before any read/write to prevent lost updates
+                cur.execute(
+                    "SELECT paper_cash_balance FROM paper_portfolio_balance "
+                    "WHERE source = 'trading212' FOR UPDATE"
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise PortfolioUpdateError("No balance row found in paper_portfolio_balance for source trading212")
+
                 # Apply Trading 212 balance if fetched
                 if t212_balance is not None:
                     cur.execute(
@@ -434,13 +515,9 @@ class SignalExecutor:
                         (t212_balance,)
                     )
                     cash_updated = True
-
-                # Fetch cash balance for the Trading 212 portfolio
-                cur.execute("SELECT paper_cash_balance FROM paper_portfolio_balance WHERE source = 'trading212'")
-                row = cur.fetchone()
-                t212_nav = Decimal(str(row[0])) if row is not None else None
-                if t212_nav is None:
-                    raise PortfolioUpdateError("No balance row found in paper_portfolio_balance for source trading212")
+                    t212_nav = t212_balance
+                else:
+                    t212_nav = Decimal(str(row[0]))
 
                 # Get open positions (single query)
                 cur.execute("SELECT id, asset, qty, entry_price, current_price FROM paper_positions")
@@ -867,6 +944,8 @@ class SignalExecutor:
         _parallel_results: Dict[int, Tuple[Optional[Tuple[bool, bool]], Optional[Exception]]] = {}  # config_id -> ((long_entry, long_exit), error)
         # Pre-built data for configs that pass all pre-eval checks
         _config_precomputed: Dict[int, Tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]] = {}  # config_id -> (df_1m, df_aggregated, last_closed_time)
+        # Tracks whether strategy signals were evaluated on a fresh closed bar for this config
+        _signal_bar_by_config: Dict[int, Optional[pd.Timestamp]] = {}
 
         t_after_redis = time.monotonic()
 
@@ -971,11 +1050,20 @@ class SignalExecutor:
                 
             # Get latest closed bar timestamp (before the still-forming bar)
             last_closed_time = df_aggregated.index[-2]
-            
-            # Skip if this config's last closed bar timestamp has not changed (N-10)
-            if self._last_eval_timestamps.get(config_id) == last_closed_time:
+
+            new_closed_bar = self._last_eval_timestamps.get(config_id) != last_closed_time
+
+            # Strategy signals are evaluated once per closed bar. Open positions
+            # must still be processed every cycle so ExitRules (SL/TP/trailing)
+            # react to intrabar moves without waiting for the next candle close.
+            if not new_closed_bar:
+                if not has_position:
+                    continue
+                _config_precomputed[config_id] = (df_1m, df_aggregated, last_closed_time)
+                _parallel_results[config_id] = ((False, False), None)
+                _signal_bar_by_config[config_id] = None
                 continue
-            
+
             # P4: Queue for strategy evaluation
             try:
                 strat_info = StrategyRegistry.get(strategy_name)
@@ -989,6 +1077,7 @@ class SignalExecutor:
                     # Cache hit — store precomputed boolean signals directly
                     _parallel_results[config_id] = (cached[1], None)
                     _config_precomputed[config_id] = (df_1m, df_aggregated, last_closed_time)
+                    _signal_bar_by_config[config_id] = last_closed_time
                     logger.debug("[SignalExecutor] Cache hit for %s/%s @ %s", asset, timeframe, last_closed_time)
                 else:
                     # Parse config overrides and queue for evaluation
@@ -998,6 +1087,7 @@ class SignalExecutor:
                         asset, float(initial_capital_bucket), timeframe, last_closed_time, cache_key,
                     ))
                     _config_precomputed[config_id] = (df_1m, df_aggregated, last_closed_time)
+                    _signal_bar_by_config[config_id] = last_closed_time
             except Exception as strat_err:
                 logger.exception(f"[PaperTrader] Error preparing strategy {strategy_name} for {asset}")
                 # P3: Defer status update to batch flush
@@ -1094,13 +1184,11 @@ class SignalExecutor:
             # P3: Defer status update to batch flush
             _status_updates.append(('active', None, None, config_id))
 
-            # Update last evaluated timestamp
-            self._last_eval_timestamps[config_id] = last_closed_time
-                
             # Fetch current live price (P2-FIX: pre-batched Redis mget cache first, then Postgres)
             current_price = live_prices_cache.get(asset.lower())
             now_utc = datetime.now(timezone.utc)
             price_age_s = None
+            price_row = None
             if current_price is None:
                 with conn.cursor() as cur:
                     cur.execute("SELECT price, updated_at FROM live_prices WHERE ticker = %s", (asset.lower(),))
@@ -1120,6 +1208,8 @@ class SignalExecutor:
             if current_price is None:
                 if price_row is None:
                     fail_reason = 'No price in database'
+                elif price_age_s is None:
+                    fail_reason = 'No fresh price available (updated_at missing)'
                 else:
                     fail_reason = f'No fresh price available (age: {price_age_s:.0f}s)'
                 self.log_evaluation(
@@ -1129,6 +1219,11 @@ class SignalExecutor:
                     fail_reason=fail_reason
                 )
                 continue
+
+            # A fresh price is available: only now consume the closed-bar signal.
+            signal_bar = _signal_bar_by_config.get(config_id)
+            if signal_bar is not None:
+                self._last_eval_timestamps[config_id] = signal_bar
                 
             if not has_position:
                 # Evaluate Entry (Long Only)
@@ -1237,9 +1332,9 @@ class SignalExecutor:
                         continue
 
                     qty = allocated_cash / current_price
-                    # Handle fractional precision
+                    # Handle fractional precision without ever rounding an order upward
                     qty_precision = indicator_params.get("quantity_precision", 6)
-                    qty = round(qty, qty_precision)
+                    qty = self._round_qty_down(qty, qty_precision)
                     if qty <= 0:
                         self.log_evaluation(
                             strategy_name, asset, timeframe,
@@ -1261,7 +1356,7 @@ class SignalExecutor:
                     if total_buy_cost > cash_balance:
                         # Safety adjust to available cash
                         qty = cash_balance / current_price
-                        qty = round(qty, qty_precision)
+                        qty = self._round_qty_down(qty, qty_precision)
                         actual_cost = qty * current_price
                         total_buy_cost = actual_cost
                         if qty <= 0:
@@ -1276,12 +1371,11 @@ class SignalExecutor:
                                 }
                             )
                             continue
-                    # Pre-Trade Controls check
+                    # Pre-Trade Controls check (aggregate all strategies on this asset)
                     try:
                         from backtest_engine.live.controls import PreTradeController
                         ptc = PreTradeController()
-                        pos_key = (asset.lower(), strategy_name, timeframe)
-                        current_qty = active_positions[pos_key][1] if pos_key in active_positions else Decimal("0.0")
+                        current_qty = self._aggregate_asset_qty(active_positions, asset)
                         ptc.check_limits(
                             ticker=asset,
                             quantity=qty,
@@ -1307,33 +1401,9 @@ class SignalExecutor:
                         continue
 
                     # Execute BUY
-                    import os
-                    import uuid
-                    client_order_id = str(uuid.uuid4())
-                    if os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true":
-                        if self.t212_client:
-                            try:
-                                # Résoudre le ticker Trading 212
-                                t212_ticker = self.t212_resolver.resolve(asset)
-                                logger.info(f"[PaperTrader] Routing real market BUY order for {asset} (mapped to {t212_ticker}) with client_order_id {client_order_id}: {qty} units")
-                                
-                                # Placer l'ordre réel (idempotent)
-                                order_res = self.t212_client.place_market_order(
-                                    ticker=t212_ticker,
-                                    quantity=float(qty),
-                                    client_order_id=client_order_id
-                                )
-                                logger.info(f"[PaperTrader] T212 API Order Success: {order_res}")
-                            except Exception as e:
-                                logger.exception(f"[PaperTrader] T212 API BUY order failed for {asset}")
-                                self.log_evaluation(
-                                    strategy_name, asset, timeframe,
-                                    price=current_price, signal_type='ENTRY',
-                                    signal_triggered=True, status='FAILED',
-                                    fail_reason=f"T212 API Order Error: {_extract_t212_error_detail(e)}"
-                                )
-                                continue
-                        else:
+                    if self._routing_enabled():
+                        service = self._get_order_service()
+                        if service is None:
                             logger.error("[PaperTrader] T212 client is missing while T212_PAPER_ROUTING_ENABLED is true")
                             self.log_evaluation(
                                 strategy_name, asset, timeframe,
@@ -1342,12 +1412,112 @@ class SignalExecutor:
                                 fail_reason="T212 client is uninitialized"
                             )
                             continue
+                        try:
+                            t212_ticker = self.t212_resolver.resolve(asset)
+                            outcome = service.submit_order(
+                                conn,
+                                side="BUY",
+                                asset=asset,
+                                broker_ticker=t212_ticker,
+                                strategy_name=strategy_name,
+                                timeframe=timeframe,
+                                quantity=qty,
+                                price=current_price,
+                                reference_price=Decimal(str(last_closed_bar["close"])),
+                            )
+                        except Exception as e:
+                            logger.exception(f"[PaperTrader] Routed BUY execution error for {asset}")
+                            self._last_eval_timestamps.pop(config_id, None)
+                            self.log_evaluation(
+                                strategy_name, asset, timeframe,
+                                price=current_price, signal_type='ENTRY',
+                                signal_triggered=True, status='FAILED',
+                                fail_reason=f"T212 API Order Error: {_extract_t212_error_detail(e)}"
+                            )
+                            continue
+
+                        if outcome.cash_balance is not None:
+                            balances[source] = (
+                                outcome.cash_balance,
+                                outcome.total_nav if outcome.total_nav is not None else total_nav,
+                            )
+                        if outcome.position_id is not None and outcome.position_qty > 0:
+                            active_positions[(asset.lower(), strategy_name, timeframe)] = (
+                                outcome.position_id,
+                                outcome.position_qty,
+                                outcome.position_entry_price or current_price,
+                            )
+
+                        if outcome.status in ("FILLED", "PARTIAL") and outcome.applied_qty > 0:
+                            if redis_client:
+                                try:
+                                    redis_client.delete(f"perf_metrics:{asset.lower()}")
+                                except Exception as re_err:
+                                    logger.warning(f"[PaperTrader] Failed to clear metrics cache for {asset} on BUY: {re_err}")
+                            self.log_evaluation(
+                                strategy_name, asset, timeframe,
+                                price=outcome.fill_price or current_price,
+                                signal_type='ENTRY',
+                                signal_triggered=True,
+                                status='EXECUTED',
+                                fail_reason=None if outcome.status == "FILLED" else (outcome.error or "Partial fill"),
+                                details={
+                                    "qty": float(outcome.applied_qty),
+                                    "broker_filled_qty": float(outcome.filled_qty),
+                                    "cost": float(outcome.applied_qty * (outcome.fill_price or current_price)),
+                                    "broker_order_id": outcome.broker_order_id,
+                                    "intent_id": outcome.intent_id,
+                                    "partial": outcome.status == "PARTIAL",
+                                    "indicator_values": {},
+                                },
+                            )
+                        elif outcome.status == "PENDING":
+                            self.log_evaluation(
+                                strategy_name, asset, timeframe,
+                                price=current_price, signal_type='ENTRY',
+                                signal_triggered=True, status='PENDING',
+                                fail_reason="Broker order submitted; waiting for fill confirmation",
+                                details={
+                                    "intent_id": outcome.intent_id,
+                                    "broker_order_id": outcome.broker_order_id,
+                                },
+                            )
+                        else:
+                            if outcome.status == "FAILED":
+                                self._last_eval_timestamps.pop(config_id, None)
+                            self.log_evaluation(
+                                strategy_name, asset, timeframe,
+                                price=current_price, signal_type='ENTRY',
+                                signal_triggered=True,
+                                status='FAILED',
+                                fail_reason=outcome.error or f"Broker order not filled ({outcome.status})",
+                                details={
+                                    "intent_id": outcome.intent_id,
+                                    "broker_order_id": outcome.broker_order_id,
+                                    "status": outcome.status,
+                                },
+                            )
+                        continue
 
                     try:
                         with conn.cursor() as cur:
-                            # Lock the balance row first to prevent concurrent balance mutations
+                            # Lock and re-read the live cash balance before committing a BUY
                             cur.execute("SELECT paper_cash_balance FROM paper_portfolio_balance WHERE source = %s FOR UPDATE", (source,))
-                            
+                            locked_cash_row = cur.fetchone()
+                            locked_cash = Decimal(str(locked_cash_row[0])) if locked_cash_row else Decimal("0")
+                            if total_buy_cost > locked_cash:
+                                conn.rollback()
+                                self.log_evaluation(
+                                    strategy_name, asset, timeframe,
+                                    price=current_price, signal_type='ENTRY',
+                                    signal_triggered=True, status='REJECTED',
+                                    fail_reason=(
+                                        f"Insufficient cash under lock: required={total_buy_cost}, "
+                                        f"available={locked_cash}"
+                                    ),
+                                )
+                                continue
+
                             # 1. Insert position with RETURNING id for intra-cycle dedup (P1-FIX)
                             cur.execute("""
                                 INSERT INTO paper_positions (asset, strategy_name, timeframe, qty, entry_price, current_price, pnl, updated_at, opened_at)
@@ -1374,6 +1544,7 @@ class SignalExecutor:
                         conn.commit()
                         # P1-FIX: Inject new position into local state to prevent intra-cycle duplicates
                         active_positions[(asset.lower(), strategy_name, timeframe)] = (new_pos_id, qty, current_price)
+                        balances[source] = (max(Decimal("0"), locked_cash - total_buy_cost), total_nav)
                         if redis_client:
                             try:
                                 redis_client.delete(f"perf_metrics:{asset.lower()}")
@@ -1494,8 +1665,9 @@ class SignalExecutor:
                     # Update dynamic per-cycle fields on the (shared) broker instance
                     from backtest_engine.broker import _OpenPositionEntry
                     broker.cash = float(qty * entry_price)
+                    opened_at = positions_opened_at.get((asset.lower(), strategy_name, timeframe))
                     broker._open_entry = _OpenPositionEntry(
-                        timestamp=last_closed_time,
+                        timestamp=opened_at or last_closed_time,
                         order_id="dummy_entry",
                         remaining_commission=0.0
                     )
@@ -1503,21 +1675,17 @@ class SignalExecutor:
                     self._maybe_reset_exit_rules(sim_key, pos_id, broker)
 
                     if exit_rules:
-                        # A-05: ExitOrchestrator already set from cache (line 1073) or first creation
-                        
-                        # We evaluate on the last closed bar
-                        bar_dict = last_closed_bar.to_dict()
-                        bar_dict["timestamp"] = last_closed_time
-                        
-                        # We also evaluate on the current live price for immediate SL/TP
-                        live_bar_dict = bar_dict.copy()
-                        live_bar_dict["close"] = float(current_price)
+                        # Evaluate exactly once per cycle on a coherent live bar so
+                        # ExitRules react intrabar and stateful counters advance once.
+                        live_bar_dict = last_closed_bar.to_dict()
+                        live_close = float(current_price)
+                        live_bar_dict["close"] = live_close
+                        live_bar_dict["high"] = max(float(live_bar_dict.get("high", live_close)), live_close)
+                        live_bar_dict["low"] = min(float(live_bar_dict.get("low", live_close)), live_close)
                         live_bar_dict["timestamp"] = datetime.now(timezone.utc)
-                        
-                        closed_action = broker.exit_orchestrator.evaluate(bar_dict, broker.position)
-                        live_action = broker.exit_orchestrator.evaluate(live_bar_dict, broker.position)
-                        
-                        action = closed_action or live_action
+                        live_bar_dict["bar_id"] = last_closed_time
+
+                        action = broker.exit_orchestrator.evaluate(live_bar_dict, broker.position)
                         if action:
                             trigger_exit = True
                             exit_reason = f"{action.rule_name}: {action.comment}"
@@ -1531,13 +1699,14 @@ class SignalExecutor:
                         # Fetch total portfolio NAV for PTC validation from loaded balances
                         balance_row = balances.get(source)
                         total_nav = balance_row[1] if balance_row else Decimal("0.0")
-                        
+                        aggregate_qty = self._aggregate_asset_qty(active_positions, asset)
+
                         ptc.check_limits(
                             ticker=asset,
                             quantity=-qty,  # Negative for sell/exit
                             price=current_price,
                             current_nav=total_nav,
-                            current_position_qty=qty,
+                            current_position_qty=aggregate_qty,
                             reference_price=Decimal(str(last_closed_bar["close"]))
                         )
                     except Exception as ptce:
@@ -1557,68 +1726,9 @@ class SignalExecutor:
                         continue
 
                     # Execute SELL
-                    import os
-                    import uuid
-                    client_order_id = str(uuid.uuid4())
-                    if os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true":
-                        if self.t212_client:
-                            try:
-                                # Résoudre le ticker Trading 212
-                                t212_ticker = self.t212_resolver.resolve(asset)
-                                
-                                # Déterminer la quantité à vendre réellement sans liquider la micro-position de tracking
-                                sell_qty = qty
-                                bootstrapper = self.t212_bootstrapper
-                                if bootstrapper:
-                                    try:
-                                        real_positions = self.t212_client.get_positions()
-                                        real_qty = Decimal("0")
-                                        for pos in real_positions:
-                                            if pos.get("instrument", {}).get("ticker") == t212_ticker:
-                                                real_qty = Decimal(str(pos.get("quantity", "0")))
-                                                break
-                                        
-                                        if real_qty > Decimal("0"):
-                                            # T212-FIX: L'API T212 interprète une quantité négative comme la
-                                            # quantité TOTALE de position à vendre, et exige qu'une position
-                                            # restante d'au moins 1.00 unité soit conservée. Vendre
-                                            # real_qty - micro_qty (micro ~0.0001) laisserait une position
-                                            # < 1.00 et provoquerait un 400 "must have opened position at
-                                            # least 1.00". On ne vend donc que le surplus au-dessus de 1.00.
-                                            micro_qty = Decimal(str(bootstrapper.micro_qty))
-                                            max_sellable = real_qty - max(Decimal("1.00"), micro_qty)
-                                            if max_sellable < Decimal("0"):
-                                                max_sellable = Decimal("0")
-                                            sell_qty = min(qty, max_sellable)
-                                    except Exception as e:
-                                        logger.warning(f"[PaperTrader] Failed to adjust sell quantity for {asset} to protect micro-position: {e}")
-                                
-                                if sell_qty > Decimal("0"):
-                                    logger.info(f"[PaperTrader] Routing real market SELL order for {asset} (mapped to {t212_ticker}) with client_order_id {client_order_id}: {-sell_qty} units (target paper qty: {-qty})")
-                                    # Placer l'ordre réel (négatif pour la vente) (idempotent)
-                                    order_res = self.t212_client.place_market_order(
-                                        ticker=t212_ticker,
-                                        quantity=float(-sell_qty),
-                                        client_order_id=client_order_id
-                                    )
-                                    logger.info(f"[PaperTrader] T212 API Order Success: {order_res}")
-                                else:
-                                    logger.info(f"[PaperTrader] Skipping real market SELL order for {asset} (only micro-position of tracking remains).")
-                            except Exception as e:
-                                logger.exception(f"[PaperTrader] T212 API SELL order failed for {asset}")
-                                self.log_evaluation(
-                                    strategy_name, asset, timeframe,
-                                    price=current_price, signal_type='EXIT',
-                                    signal_triggered=True, status='FAILED',
-                                    fail_reason=f"T212 API Order Error: {_extract_t212_error_detail(e)}",
-                                    details={
-                                        "qty": float(qty),
-                                        "entry_price": float(entry_price),
-                                        "current_price": float(current_price)
-                                    }
-                                )
-                                continue
-                        else:
+                    if self._routing_enabled():
+                        service = self._get_order_service()
+                        if service is None:
                             logger.error("[PaperTrader] T212 client is missing while T212_PAPER_ROUTING_ENABLED is true")
                             self.log_evaluation(
                                 strategy_name, asset, timeframe,
@@ -1632,6 +1742,109 @@ class SignalExecutor:
                                 }
                             )
                             continue
+                        try:
+                            t212_ticker = self.t212_resolver.resolve(asset)
+                            outcome = service.submit_order(
+                                conn,
+                                side="SELL",
+                                asset=asset,
+                                broker_ticker=t212_ticker,
+                                strategy_name=strategy_name,
+                                timeframe=timeframe,
+                                quantity=qty,
+                                price=current_price,
+                                reference_price=Decimal(str(last_closed_bar["close"])),
+                                exit_reason=exit_reason,
+                            )
+                        except Exception as e:
+                            logger.exception(f"[PaperTrader] Routed SELL execution error for {asset}")
+                            self._last_eval_timestamps.pop(config_id, None)
+                            self.log_evaluation(
+                                strategy_name, asset, timeframe,
+                                price=current_price, signal_type='EXIT',
+                                signal_triggered=True, status='FAILED',
+                                fail_reason=f"T212 API Order Error: {_extract_t212_error_detail(e)}",
+                                details={
+                                    "qty": float(qty),
+                                    "entry_price": float(entry_price),
+                                    "current_price": float(current_price)
+                                }
+                            )
+                            continue
+
+                        if outcome.cash_balance is not None:
+                            balances[source] = (
+                                outcome.cash_balance,
+                                outcome.total_nav if outcome.total_nav is not None else total_nav,
+                            )
+
+                        if outcome.status in ("FILLED", "PARTIAL") and outcome.applied_qty > 0:
+                            if outcome.position_id is not None and outcome.position_qty > 0:
+                                active_positions[(asset.lower(), strategy_name, timeframe)] = (
+                                    outcome.position_id,
+                                    outcome.position_qty,
+                                    outcome.position_entry_price or entry_price,
+                                )
+                            else:
+                                active_positions.pop((asset.lower(), strategy_name, timeframe), None)
+                            if redis_client:
+                                try:
+                                    redis_client.delete(f"perf_metrics:{asset.lower()}")
+                                except Exception as re_err:
+                                    logger.warning(f"[PaperTrader] Failed to clear metrics cache for {asset} on SELL: {re_err}")
+                            effective_price = outcome.fill_price or current_price
+                            realized_pnl = (effective_price - entry_price) * outcome.applied_qty
+                            self.log_evaluation(
+                                strategy_name, asset, timeframe,
+                                price=effective_price,
+                                signal_type='EXIT',
+                                signal_triggered=True,
+                                status='EXECUTED',
+                                fail_reason=f"Exit rule matched: {exit_reason}",
+                                details={
+                                    "qty": float(outcome.applied_qty),
+                                    "broker_filled_qty": float(outcome.filled_qty),
+                                    "entry_price": float(entry_price),
+                                    "revenue": float(effective_price * outcome.applied_qty),
+                                    "pnl": float(realized_pnl),
+                                    "exit_reason": exit_reason,
+                                    "broker_order_id": outcome.broker_order_id,
+                                    "intent_id": outcome.intent_id,
+                                    "partial": outcome.status == "PARTIAL",
+                                },
+                            )
+                            if outcome.status == "FILLED":
+                                self._schedule_targeted_bootstrap(asset)
+                        elif outcome.status == "PENDING":
+                            self.log_evaluation(
+                                strategy_name, asset, timeframe,
+                                price=current_price, signal_type='EXIT',
+                                signal_triggered=True, status='PENDING',
+                                fail_reason="Broker order submitted; waiting for fill confirmation",
+                                details={
+                                    "intent_id": outcome.intent_id,
+                                    "broker_order_id": outcome.broker_order_id,
+                                    "qty": float(qty),
+                                },
+                            )
+                        else:
+                            if outcome.status == "FAILED":
+                                self._last_eval_timestamps.pop(config_id, None)
+                            self.log_evaluation(
+                                strategy_name, asset, timeframe,
+                                price=current_price, signal_type='EXIT',
+                                signal_triggered=True, status='FAILED',
+                                fail_reason=outcome.error or f"Broker order not filled ({outcome.status})",
+                                details={
+                                    "intent_id": outcome.intent_id,
+                                    "broker_order_id": outcome.broker_order_id,
+                                    "status": outcome.status,
+                                    "qty": float(qty),
+                                    "entry_price": float(entry_price),
+                                    "current_price": float(current_price),
+                                },
+                            )
+                        continue
 
                     # Trading 212 commission is 0.0000% (AGENTS.md §2.2)
                     actual_revenue = qty * current_price
@@ -1641,9 +1854,11 @@ class SignalExecutor:
 
                     try:
                         with conn.cursor() as cur:
-                            # Lock the balance row first
+                            # Lock the balance row first and use its live value
                             cur.execute("SELECT paper_cash_balance FROM paper_portfolio_balance WHERE source = %s FOR UPDATE", (source,))
-                            
+                            locked_cash_row = cur.fetchone()
+                            locked_cash = Decimal(str(locked_cash_row[0])) if locked_cash_row else Decimal("0")
+
                             # Remove position using RETURNING to verify it actually existed
                             cur.execute("DELETE FROM paper_positions WHERE id = %s RETURNING id", (pos_id,))
                             deleted_row = cur.fetchone()
@@ -1670,6 +1885,7 @@ class SignalExecutor:
                         conn.commit()
                         # P1-FIX: Remove position from local state to prevent intra-cycle stale reads
                         active_positions.pop((asset.lower(), strategy_name, timeframe), None)
+                        balances[source] = (locked_cash + net_revenue, total_nav + pnl)
                         if redis_client:
                             try:
                                 redis_client.delete(f"perf_metrics:{asset.lower()}")
@@ -1677,13 +1893,8 @@ class SignalExecutor:
                                 logger.warning(f"[PaperTrader] Failed to clear metrics cache for {asset} on SELL: {re_err}")
                         logger.info(f"[PaperTrader] Executed virtual SELL for {asset} ({strategy_name}) [Reason: {exit_reason}]: {qty} units @ {current_price} € (PnL: {pnl} €, Net Revenue: {net_revenue} €)")
                         
-                        # Auto-cicatrisation réactive instantanée si la micro-position a quand même disparu
-                        if self.t212_bootstrapper:
-                            try:
-                                logger.info(f"[PaperTrader] Triggering reactive self-healing bootstrap for {asset} after EXIT.")
-                                self.t212_bootstrapper.bootstrap()
-                            except Exception as e:
-                                logger.error(f"[PaperTrader] Failed to run reactive self-healing bootstrap for {asset}: {e}")
+                        # Réactive bootstrap ciblée uniquement en mode routé, hors boucle d'évaluation
+                        self._schedule_targeted_bootstrap(asset)
                         
                         self.log_evaluation(
                             strategy_name, asset, timeframe,

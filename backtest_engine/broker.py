@@ -365,9 +365,11 @@ class SafetyStopExitRule(ExitRule):
         self.max_loss_pct = max_loss_pct
         self.max_bars = max_bars
         self.bars_in_trade = 0
+        self._last_counted_bar_id = None
 
     def reset(self) -> None:
         self.bars_in_trade = 0
+        self._last_counted_bar_id = None
 
     def evaluate(self, bar: dict, position: Position) -> ExitAction | None:
         if position.is_flat:
@@ -386,8 +388,13 @@ class SafetyStopExitRule(ExitRule):
         if not safety_direction_allowed:
             return None
 
-        # Increment bars in trade count
-        self.bars_in_trade += 1
+        # Increment bars in trade count. When bar_id is provided (live evaluation
+        # on the same closed bar across multiple cycles), count each bar once.
+        bar_id = bar.get("bar_id")
+        if bar_id is None or bar_id != self._last_counted_bar_id:
+            self.bars_in_trade += 1
+            if bar_id is not None:
+                self._last_counted_bar_id = bar_id
 
         avg_price = position.average_price
         if pd.isna(avg_price) or avg_price == 0:

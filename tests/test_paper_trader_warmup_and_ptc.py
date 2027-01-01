@@ -381,27 +381,26 @@ def test_ptc_does_not_exempt_flips_or_scale_ins(current_qty: Decimal, order_qty:
     assert "Volumetric Limit Violated" in str(exc_info.value)
 
 
-def test_ptc_reducing_order_still_enforces_collar_nav_ref_and_exposure():
+def test_ptc_reducing_order_exempts_collar_but_enforces_nav_ref_and_exposure():
     """
-    // Given: A position-reducing EXIT order
-    // When:  Price collar, NAV, reference_price, or remaining exposure limit is violated
-    // Then:  PreTradeControlError is still raised with the exact expected message
+    // Given: A strictly position-reducing EXIT order with a >3% gap from the closed-bar reference
+    // When:  Price collar would previously reject the liquidation
+    // Then:  The reducing order passes the collar, while NAV/ref/exposure checks remain enforced
     """
     ptc = PreTradeController(
         max_trade_pct_nav=Decimal("0.10"),
         max_asset_pct_nav=Decimal("0.30"),
         price_collar_pct=Decimal("0.03"),
     )
-    with pytest.raises(PreTradeControlError) as collar_exc:
-        ptc.check_limits(
-            ticker="teniteur",
-            quantity=Decimal("-10"),
-            price=Decimal("105"),
-            current_nav=Decimal("5000"),
-            current_position_qty=Decimal("10"),
-            reference_price=Decimal("100"),
-        )
-    assert "Price Collar Violated" in str(collar_exc.value)
+    # Gap > 3% on a strictly reducing order must not block the liquidation.
+    ptc.check_limits(
+        ticker="teniteur",
+        quantity=Decimal("-10"),
+        price=Decimal("105"),
+        current_nav=Decimal("5000"),
+        current_position_qty=Decimal("10"),
+        reference_price=Decimal("100"),
+    )
 
     with pytest.raises(PreTradeControlError) as nav_exc:
         ptc.check_limits(

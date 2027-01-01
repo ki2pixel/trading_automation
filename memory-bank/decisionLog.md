@@ -2,6 +2,11 @@
 
 *Note: Les entrées antérieures sont archivées dans [decisionLog_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/decisionLog_archive_202608.md)*
 
+## [2027-01-01 23:57:00] - Remédiation des constats P0 Paper Trading par journal d'ordres durable et garde-fous broker-first
+- **Justification** : l'API T212 n'expose ni `clientOrderId` ni ordre idempotent ; un faux `FILLED` ou une suppression DB sans fill réel laisse une exposition orpheline. Le verrou par `(env, compte, ticker)` et le journal `paper_order_intents` empêchent les doublons et permettent la réconciliation des fills partiels/incertains.
+- **Décisions** : ajout de `paper_order_intents` (schéma v6) comme write-ahead journal ; suppression de la règle arbitraire `real_qty - 1.00` action (compte demo T212 vérifié : 13 positions < 1, minimum 0.0072) au profit d'un plafonnement sur les holdings réels ; ordres strictement réducteurs exemptés du Price Collar et du contrôle volumétrique PTC (contrôle d'exposition inchangé, arbitrage AUD-10/P1 reporté) ; panic routé passe uniquement par `execute_panic_liquidation` (502 si incomplet).
+- **Implémentation** : `backtest_engine/live/trading212/client.py`, `backtest_engine/live/paper_trading/order_execution.py`, `signal_executor.py`, `engine.py`, `api.py`, `db_setup.py`, `controls.py`, `kill_switch.py`, `runtime.py`, `run_paper_trader.py` ; tests `tests/test_p0_remediation.py`.
+
 ## [2026-12-30 23:30:00] - Date de référence de performance ajustable sans réécrire le FIFO historique
 - **Décision** : ajouter `?since=YYYY-MM-DD` à `GET /api/portfolio/performance`, borner la date à `[2026-07-26, aujourd'hui]` en `Europe/Paris`, charger tout l'historique depuis `PERFORMANCE_MIN_SINCE` et sélectionner les trades clôturés dont `exit_timestamp >= since`. Le latent reste le PnL courant des positions ouvertes.
 - **Justification** : filtrer les transactions avant le FIFO créait des ventes orphelines et un coût de revient faux pour les positions ouvertes avant la date choisie. Le latent historique exigerait des snapshots de NAV (hors périmètre).

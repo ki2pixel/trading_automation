@@ -197,14 +197,12 @@ def test_trading212_idempotency_and_reconciliation():
                 res1 = client.place_market_order("AAPL_US_EQ", 1.5)
                 assert res1["id"] == 111
 
-                # Lock should be created using client_order_id (UUID), not ticker
-                from unittest.mock import ANY
-                mock_redis.set.assert_called_with(ANY, "locked", ex=5, nx=True)
+                # Lock is per environment/account/ticker with a TTL covering broker attempts
                 args, kwargs = mock_redis.set.call_args
                 assert args[0].startswith("lock:t212:order:")
-
-                # Check delete call also used the UUID
-                mock_redis.delete.assert_called_with(args[0])
+                assert args[0].endswith(":aapl_us_eq")
+                assert kwargs["ex"] == 120
+                assert kwargs["nx"] is True
 
         with pytest.raises(ValueError) as exc_info:
             client.place_market_order("AAPL_US_EQ", 1.5)
@@ -224,10 +222,12 @@ def test_trading212_idempotency_and_reconciliation():
                 [],
                 [{"instrument": {"ticker": "AAPL_US_EQ"}, "quantity": 1.5}]
             ]):
-                res = client.place_market_order("AAPL_US_EQ", 1.5)
+                from backtest_engine.live.trading212.client import Trading212OrderUncertainError
+                with pytest.raises(Trading212OrderUncertainError):
+                    client.place_market_order("AAPL_US_EQ", 1.5)
 
-                assert res["status"] == "FILLED"
-                assert res.get("reconciled") is True
-                assert mock_req.call_count == 1
+                # One POST only: no blind replay after an ambiguous timeout.
+                assert mock_req.call_count == 2
+                assert mock_req.call_args_list[0].args[0] == "POST"
 
 

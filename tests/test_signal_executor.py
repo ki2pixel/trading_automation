@@ -171,6 +171,7 @@ class TestSignalExecutor:
         # Mock live price query + RETURNING id for intra-cycle dedup (P1-FIX)
         mock_cursor.fetchone.side_effect = [
             (Decimal("160.0"), datetime.now(timezone.utc)), # price query with updated_at
+            (Decimal("100000.0"),),  # locked cash balance FOR UPDATE
             (101,),  # RETURNING id from INSERT
         ]
 
@@ -292,6 +293,7 @@ class TestSignalExecutor:
         # Mock live price query and DELETE RETURNING
         mock_cursor.fetchone.side_effect = [
             (Decimal("165.0"), datetime.now(timezone.utc)), # price query with updated_at
+            (Decimal("100000.0"),), # locked cash balance FOR UPDATE
             (401,), # DELETE ... RETURNING id
         ]
 
@@ -403,11 +405,6 @@ class TestSignalExecutor:
 
         # Mock Trading 212 Client and Bootstrapper
         mock_t212_client = MagicMock()
-        mock_t212_client.get_positions.return_value = [
-            {"instrument": {"ticker": "SAPd_EQ"}, "quantity": 0.0001},
-            {"instrument": {"ticker": "AAPL_T212_TICKER"}, "quantity": 10.0001}  # real qty is 10.0001
-        ]
-        mock_t212_client.place_market_order.return_value = {"id": "order-123", "status": "FILLED"}
 
         # Mock Resolver
         mock_resolver = MagicMock()
@@ -428,30 +425,36 @@ class TestSignalExecutor:
         executor._t212_resolver = mock_resolver
         executor._t212_bootstrapper = mock_bootstrapper
 
-        with patch('pandas.DataFrame.resample') as mock_resample:
+        from backtest_engine.live.paper_trading.order_execution import OrderOutcome
+        outcome = OrderOutcome(
+            intent_id="intent-1",
+            status="FILLED",
+            requested_qty=Decimal("10.0001"),
+            filled_qty=Decimal("10.0001"),
+            applied_qty=Decimal("10.0001"),
+            fill_price=Decimal("165.0"),
+            broker_order_id="order-123",
+            cash_balance=Decimal("101650.0165"),
+            total_nav=Decimal("100000"),
+        )
+
+        with patch('pandas.DataFrame.resample') as mock_resample, \
+             patch('backtest_engine.live.paper_trading.order_execution.OrderExecutionService.submit_order', return_value=outcome) as mock_submit, \
+             patch.object(executor, '_schedule_targeted_bootstrap') as mock_schedule:
             mock_resample.return_value.agg.return_value.dropna.return_value = pd.DataFrame(
                 {"open": [150.0, 155.0, 160.0], "high": [151.0, 156.0, 161.0], "low": [149.0, 154.0, 159.0], "close": [150.5, 162.0, 165.0]},
                 index=idx
             )
             executor.evaluate_and_execute_strategies(mock_conn)
 
-        # Then:
-        # 1. Resolver was called to find the ticker
+        # Then: full strategy quantity is submitted; no hardcoded -1.00 share residual.
         mock_resolver.resolve.assert_called_once_with("AAPL")
+        mock_submit.assert_called_once()
+        assert mock_submit.call_args.kwargs["quantity"] == Decimal("10.0001")
+        assert mock_submit.call_args.kwargs["broker_ticker"] == "AAPL_T212_TICKER"
 
-        # 2. Trading 212 Client was called with a quantity protecting the T212 1.00 minimum:
-        # paper qty = 10.0001, real qty = 10.0001, micro_qty = 0.0001
-        # T212-FIX: max_sellable = 10.0001 - max(1.00, 0.0001) = 9.0001
-        # sell_qty = min(10.0001, 9.0001) = 9.0001
-        from unittest.mock import ANY
-        mock_t212_client.place_market_order.assert_called_once_with(
-            ticker="AAPL_T212_TICKER",
-            quantity=-9.0001,
-            client_order_id=ANY
-        )
-
-        # 3. Bootstrapper bootstrap was triggered right after exit commit
-        mock_bootstrapper.bootstrap.assert_called_once()
+        # 3. Targeted bootstrap scheduling is invoked after confirmed exit.
+        mock_schedule.assert_called_once_with("AAPL")
 
 
 
@@ -866,6 +869,7 @@ class TestRealStrategySignalExecutorE2E:
         live_price = Decimal(str(round(trigger_close, 4)))
         mock_cursor.fetchone.side_effect = [
             (live_price, datetime.now(timezone.utc)),
+            (Decimal("100000.0"),),
             (901,),
         ]
         executor = SignalExecutor(

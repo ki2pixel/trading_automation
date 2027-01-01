@@ -423,15 +423,34 @@ class KillSwitchListener:
         cancel_failures: list[str] = []
 
         if self.engine and getattr(self.engine, "t212_client", None):
+            client = self.engine.t212_client
             try:
                 logger.info("[KillSwitch] Cancelling all Trading 212 open orders...")
-                orders = await asyncio.to_thread(self.engine.t212_client.get_pending_orders)
+                orders = await asyncio.to_thread(client.get_pending_orders)
+                cancelled_count = 0
                 for order in orders:
-                    order_id = order.get("orderId")
-                    if order_id:
+                    order_id = order.get("id") or order.get("orderId")
+                    if order_id in (None, ""):
+                        cancel_failures.append(f"T212 order without id: {order}")
+                        continue
+                    try:
                         logger.info("[KillSwitch] Cancelling Trading 212 order: %s...", order_id)
-                        await asyncio.to_thread(self.engine.t212_client.cancel_order, order_id)
-                logger.info("[KillSwitch] All Trading 212 open orders successfully cancelled.")
+                        await asyncio.to_thread(client.cancel_order, str(order_id))
+                        cancelled_count += 1
+                    except Exception as order_exc:
+                        cancel_failures.append(f"T212 order {order_id}: {order_exc}")
+                        logger.exception("[KillSwitch] Failed to cancel Trading 212 order %s", order_id)
+                if not cancel_failures:
+                    logger.info(
+                        "[KillSwitch] All Trading 212 open orders successfully cancelled (%d order(s)).",
+                        cancelled_count,
+                    )
+                else:
+                    logger.error(
+                        "[KillSwitch] Trading 212 cancellation incomplete: %d cancelled, %d failure(s).",
+                        cancelled_count,
+                        len(cancel_failures),
+                    )
             except Exception as e:
                 cancel_failures.append(f"T212: {e}")
                 logger.exception("[KillSwitch] Failed to cancel Trading 212 orders")

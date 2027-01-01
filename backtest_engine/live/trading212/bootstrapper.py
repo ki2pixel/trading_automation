@@ -14,10 +14,11 @@ class Trading212Bootstrapper:
         except (ValueError, TypeError):
             self.micro_qty = 0.0001
 
-    def get_target_tickers(self) -> Set[str]:
-        """Resolves all 21 target assets to their exact T212 tickers."""
+    def get_target_tickers(self, assets: List[str] | None = None) -> Set[str]:
+        """Resolves target assets (all by default) to their exact T212 tickers."""
         tickers = set()
-        for asset in Trading212TickerResolver.STATIC_MAPPING.keys():
+        target_assets = assets if assets is not None else list(Trading212TickerResolver.STATIC_MAPPING.keys())
+        for asset in target_assets:
             try:
                 ticker = self.resolver.resolve(asset)
                 tickers.add(ticker)
@@ -25,9 +26,9 @@ class Trading212Bootstrapper:
                 print(f"[Bootstrapper] Error resolving asset {asset}: {e}")
         return tickers
 
-    def bootstrap(self) -> List[str]:
+    def bootstrap(self, assets: List[str] | None = None) -> List[str]:
         """Runs the bootstrap check and submits market buy orders for missing micro-positions."""
-        target_tickers = self.get_target_tickers()
+        target_tickers = self.get_target_tickers(assets)
         print(f"[Bootstrapper] Starting bootstrap for {len(target_tickers)} target tickers.")
 
         # 1. Fetch current open positions
