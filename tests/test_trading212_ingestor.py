@@ -1,7 +1,8 @@
 import os
 import json
+from decimal import Decimal
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from requests.exceptions import RequestException
 
 from backtest_engine.live.trading212.config import Trading212Config
@@ -71,6 +72,7 @@ def test_config_live():
             "T212_API_KEY_ID": "live_key",
             "T212_API_SECRET": "live_secret",
             "T212_ENV": "live",
+            "T212_INGESTOR_ENV": "live",
             "EXPECTED_T212_LIVE_KEY_HASH": expected_hash
         })
         with patch.dict(os.environ, env_copy, clear=True):
@@ -270,9 +272,11 @@ def test_bootstrapper_all_held(mock_client):
     mock_client.place_market_order.assert_not_called()
 
 
-def test_bootstrapper_missing_placed(mock_client):
+def test_bootstrapper_missing_placed(mock_client, tmp_path):
     # Given: Portfolio is missing SAPd_EQ, no pending order
-    resolver = Trading212TickerResolver(mock_client)
+    resolver = Trading212TickerResolver(
+        mock_client, cache_paths=[str(tmp_path / "instruments.json")]
+    )
     bootstrapper = Trading212Bootstrapper(mock_client, resolver)
 
     target_tickers = bootstrapper.get_target_tickers()
@@ -280,17 +284,26 @@ def test_bootstrapper_missing_placed(mock_client):
 
     # Mock positions returns all targets EXCEPT SAPd_EQ
     mock_positions = [{"instrument": {"ticker": ticker}, "quantity": 0.0001} for ticker in target_tickers if ticker != "SAPd_EQ"]
+    mock_client.get_instruments = MagicMock(
+        return_value=[{"ticker": ticker, "currencyCode": "EUR"} for ticker in target_tickers]
+    )
     mock_client.get_positions = MagicMock(return_value=mock_positions)
     mock_client.get_pending_orders = MagicMock(return_value=[])
-    mock_client.place_market_order = MagicMock(return_value={"id": 123, "status": "NEW"})
+    mock_client.place_bootstrap_market_order = MagicMock(
+        return_value={"id": 123, "status": "PENDING"}
+    )
 
     # When: Running bootstrap
     placed = bootstrapper.bootstrap()
 
-    # Then: Place market order is called for SAPd_EQ
+    # Then: Dedicated capped bootstrap order is called for SAPd_EQ
     assert len(placed) == 1
     assert placed[0] == "SAPd_EQ"
-    mock_client.place_market_order.assert_called_once_with("SAPd_EQ", 0.0001)
+    call = mock_client.place_bootstrap_market_order.call_args
+    assert call.args[0] == "SAPd_EQ"
+    assert call.args[1] == Decimal("0.0001")
+    assert call.kwargs["max_quantity"] == bootstrapper.max_qty
+    assert call.kwargs["max_notional"] == bootstrapper.max_notional
 
 
 def test_bootstrapper_pending_skipped(mock_client):
@@ -324,6 +337,7 @@ def test_ingestor_success(mock_client, tmp_path):
     # Given: Price ingestor with dummy cache path and mock positions
     cache_file = str(tmp_path / "prices.json")
     ingestor = Trading212PriceIngestor(mock_client, cache_path=cache_file)
+    ingestor._is_market_open = MagicMock(return_value=True)
 
     mock_positions = [
         {"instrument": {"ticker": "SAPd_EQ"}, "currentPrice": 185.5},
@@ -334,12 +348,12 @@ def test_ingestor_success(mock_client, tmp_path):
     # When: Running poll and cache
     prices = ingestor.poll_and_cache()
 
-    # Then: Prices are resolved, stored in dictionary, and cached to file
-    assert prices == {"SAP": 185.5, "ZEAL.CO": 25.2}
+    # Then: Prices are resolved to canonical lowercase keys and cached to file
+    assert prices == {"sap": 185.5, "zeal.co": 25.2}
     assert os.path.exists(cache_file)
     with open(cache_file, "r") as f:
         cached_data = json.load(f)
-    assert cached_data == {"SAP": 185.5, "ZEAL.CO": 25.2}
+    assert cached_data == {"sap": 185.5, "zeal.co": 25.2}
 
 
 def test_ingestor_empty(mock_client, tmp_path):
@@ -361,6 +375,7 @@ def test_ingestor_ignores_unauthorized(mock_client, tmp_path):
     # Given: Price ingestor with mock positions including an unauthorized one
     cache_file = str(tmp_path / "prices.json")
     ingestor = Trading212PriceIngestor(mock_client, cache_path=cache_file)
+    ingestor._is_market_open = MagicMock(return_value=True)
 
     mock_positions = [
         {"instrument": {"ticker": "SAPd_EQ"}, "currentPrice": 185.5},
@@ -371,12 +386,12 @@ def test_ingestor_ignores_unauthorized(mock_client, tmp_path):
     # When: Running poll and cache
     prices = ingestor.poll_and_cache()
 
-    # Then: SAP_US_EQ is ignored, only SAP is processed
-    assert prices == {"SAP": 185.5}
+    # Then: SAP_US_EQ is ignored, only canonical lowercase sap is processed
+    assert prices == {"sap": 185.5}
     assert os.path.exists(cache_file)
     with open(cache_file, "r") as f:
         cached_data = json.load(f)
-    assert cached_data == {"SAP": 185.5}
+    assert cached_data == {"sap": 185.5}
 
 
 # =====================================================================
@@ -446,17 +461,16 @@ def test_ingestor_graceful_shutdown(mock_client, tmp_path):
 
 
 @patch("run_ingestor.get_redis_client")
-@patch("run_ingestor.get_db_connection")
-def test_run_ingestor_web_app(mock_get_db_conn, mock_get_redis):
-    from run_ingestor import health_check, get_prices
+def test_run_ingestor_web_app(mock_get_redis):
+    from fastapi.testclient import TestClient
     import run_ingestor
+    from run_ingestor import health_check
 
     mock_get_redis.return_value = None
-    mock_get_db_conn.side_effect = Exception("DB disabled in tests")
 
     # Given: We mock run_ingestor's ingestor instance
     mock_ing = MagicMock()
-    mock_ing.read_cache.return_value = {"AAPL": 150.0}
+    mock_ing.read_cache.return_value = {"aapl": 150.0}
     run_ingestor.t212_ingestor = mock_ing
 
     # When: Calling health_check
@@ -464,10 +478,19 @@ def test_run_ingestor_web_app(mock_get_db_conn, mock_get_redis):
     # Then: Health is OK
     assert resp_health == {"status": "healthy"}
 
-    # When: Calling get_prices
-    resp_prices = get_prices()
+    # When: Calling authenticated /prices
+    client = TestClient(run_ingestor.app)
+    with patch.dict(
+        os.environ,
+        {"DATABASE_URL": "", "INGESTOR_API_KEY": "test-ingestor-key"},
+    ):
+        resp_prices = client.get(
+            "/prices",
+            headers={"Authorization": "Bearer test-ingestor-key"},
+        )
     # Then: Prices are returned
-    assert resp_prices == {"AAPL": 150.0}
+    assert resp_prices.status_code == 200
+    assert resp_prices.json() == {"aapl": 150.0}
 
 
 def test_bootstrapper_env_quantity(mock_client):
@@ -476,24 +499,24 @@ def test_bootstrapper_env_quantity(mock_client):
     with patch.dict(os.environ, {"T212_BOOTSTRAP_QTY": "0.015"}):
         bootstrapper = Trading212Bootstrapper(mock_client, resolver)
         # Then: micro_qty is resolved to the env value
-        assert bootstrapper.micro_qty == 0.015
+        assert bootstrapper.micro_qty == Decimal("0.015")
 
 
 def test_tracker_env_threshold(mock_client):
     # Given: T212_MICRO_POSITION_THRESHOLD is set in environment
     with patch.dict(os.environ, {"T212_MICRO_POSITION_THRESHOLD": "0.005"}):
         tracker = Trading212PositionTracker(mock_client)
-        # Then: micro_threshold matches env value
-        assert tracker.micro_threshold == 0.005
+        # Then: micro_threshold matches env value as an exact Decimal
+        assert tracker.micro_threshold == Decimal("0.005")
 
     # Given: Only T212_BOOTSTRAP_QTY is set in environment
     with patch.dict(os.environ, {"T212_BOOTSTRAP_QTY": "0.02"}):
         tracker = Trading212PositionTracker(mock_client)
         # Then: micro_threshold falls back to T212_BOOTSTRAP_QTY value
-        assert tracker.micro_threshold == 0.02
+        assert tracker.micro_threshold == Decimal("0.02")
 
 
-@patch("backtest_engine.live.trading212.client.Trading212Client.place_market_order")
+@patch("backtest_engine.live.trading212.client.Trading212Client.place_bootstrap_market_order")
 def test_bootstrapper_adaptive_retry_precision(mock_place, mock_client):
     resolver = Trading212TickerResolver(mock_client)
     bootstrapper = Trading212Bootstrapper(mock_client, resolver)
@@ -519,7 +542,7 @@ def test_bootstrapper_adaptive_retry_precision(mock_place, mock_client):
     err_precision = HTTPError(response=resp_precision)
 
     # 3rd response: success
-    resp_success = {"id": 999, "status": "NEW"}
+    resp_success = {"id": 999, "status": "PENDING"}
 
     mock_place.side_effect = [err_min_qty, err_precision, resp_success]
 
@@ -530,9 +553,13 @@ def test_bootstrapper_adaptive_retry_precision(mock_place, mock_client):
     assert res == resp_success
     assert mock_place.call_count == 3
 
-    mock_place.assert_any_call("TW10d_EQ", 0.0001)
-    mock_place.assert_any_call("TW10d_EQ", 0.04016164)
-    mock_place.assert_any_call("TW10d_EQ", 0.041)
+    quantities = [call.args[1] for call in mock_place.call_args_list]
+    assert quantities == [
+        Decimal("0.00010000"),
+        Decimal("0.04016164"),
+        Decimal("0.040"),
+    ]
+    assert all(call.args[0] == "TW10d_EQ" for call in mock_place.call_args_list)
 
 
 # =====================================================================
@@ -587,71 +614,103 @@ def test_ingestor_postgres_write(mock_get_db_conn, mock_client):
     mock_conn.cursor.return_value.__enter__.return_value = mock_cur
     mock_get_db_conn.return_value.__enter__.return_value = mock_conn
 
-    # Setup ingestor with DATABASE_URL disabled initially so initialization doesn't use the mock
+    # Setup ingestor with DATABASE_URL enabled while forcing markets open
     with patch.dict(os.environ, {"DATABASE_URL": "postgresql://mock_url"}):
         ingestor = Trading212PriceIngestor(mock_client)
+        ingestor._is_market_open = MagicMock(return_value=True)
         mock_get_db_conn.reset_mock()
         mock_cur.execute.reset_mock()
+        mock_cur.executemany.reset_mock()
         mock_conn.commit.reset_mock()
 
         # When: writing price updates to cache
         prices = {"AAPL": 150.0, "MSFT": 300.0}
         ingestor._write_cache(prices)
 
-        # Then: it writes to PostgreSQL
+        # Then: it writes to PostgreSQL using batched executemany calls
         assert mock_get_db_conn.call_count == 1
-        assert mock_cur.execute.call_count == 5
+        assert mock_cur.executemany.call_count == 2
 
         # Verify the UPSERT statement is formatted correctly
-        call_args_list = mock_cur.execute.call_args_list
-        assert len(call_args_list) == 5
+        calls = mock_cur.executemany.call_args_list
+        prices_query, prices_params = calls[0].args
+        assert "INSERT INTO live_prices" in prices_query
+        assert "ON CONFLICT (ticker)" in prices_query
+        assert "DO UPDATE SET price = EXCLUDED.price" in prices_query
+        assert prices_params == [("aapl", Decimal("150.0")), ("msft", Decimal("300.0"))]
 
-        # Check first query
-        first_query = call_args_list[0][0][0]
-        first_params = call_args_list[0][0][1]
-        assert "INSERT INTO live_prices" in first_query
-        assert "ON CONFLICT (ticker)" in first_query
-        assert "DO UPDATE SET price = EXCLUDED.price" in first_query
-        assert first_params == ("aapl", 150.0)
+        candles_query, candles_params = calls[1].args
+        assert "INSERT INTO live_candles_1m" in candles_query
+        assert len(candles_params) == 2
+        assert candles_params[0][0] == "aapl"
 
         # And connection commits
         mock_conn.commit.assert_called_once()
 
 
 @patch("run_ingestor.get_redis_client")
-@patch("run_ingestor.get_db_connection")
-def test_run_ingestor_postgres_read(mock_get_db_conn, mock_get_redis):
+@pytest.mark.asyncio
+async def test_run_ingestor_postgres_read(mock_get_redis):
     import run_ingestor
     from run_ingestor import get_prices
+    from starlette.requests import Request
 
     # Ensure Redis client is None (fallback to DB)
     mock_get_redis.return_value = None
 
     # Mock ingestor fallback just in case
     mock_ing = MagicMock()
-    mock_ing.read_cache.return_value = {"AAPL": 150.0}
+    mock_ing.read_cache.return_value = {"aapl": 150.0}
     run_ingestor.t212_ingestor = mock_ing
 
-    # Case 1: DATABASE_URL is set, DB query succeeds
-    mock_conn = MagicMock()
-    mock_cur = MagicMock()
-    mock_cur.fetchall.return_value = [("AAPL", 155.0), ("MSFT", 305.0)]
-    mock_conn.cursor.return_value.__enter__.return_value = mock_cur
-    mock_get_db_conn.return_value.__enter__.return_value = mock_conn
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/prices",
+            "headers": [(b"authorization", b"Bearer test-key")],
+        }
+    )
 
-    with patch.dict(os.environ, {"DATABASE_URL": "postgresql://mock_url"}):
-        res = get_prices()
-        assert res == {"AAPL": 155.0, "MSFT": 305.0}
-        mock_get_db_conn.assert_called_once()
-        mock_cur.execute.assert_called_once_with("SELECT ticker, price FROM live_prices")
+    # Case 1: DATABASE_URL is set, asyncpg query succeeds
+    mock_conn = MagicMock()
+    mock_conn.fetch = AsyncMock(
+        return_value=[("AAPL", 155.0), ("MSFT", 305.0)]
+    )
+    acquire_ctx = MagicMock()
+    acquire_ctx.__aenter__ = AsyncMock(return_value=mock_conn)
+    acquire_ctx.__aexit__ = AsyncMock(return_value=False)
+    mock_pool = MagicMock()
+    mock_pool.acquire = MagicMock(return_value=acquire_ctx)
+    mock_get_pool = AsyncMock(return_value=mock_pool)
+
+    with patch("run_ingestor.get_async_pool", mock_get_pool), patch.dict(
+        os.environ,
+        {
+            "DATABASE_URL": "postgresql://mock_url",
+            "INGESTOR_API_KEY": "test-key",
+        },
+    ):
+        res = await get_prices(request)
+        assert res == {"aapl": 155.0, "msft": 305.0}
+        mock_get_pool.assert_awaited_once()
+        mock_conn.fetch.assert_awaited_once_with(
+            "SELECT ticker, price FROM live_prices"
+        )
 
     # Case 2: DATABASE_URL is set, but DB query fails (should fallback to cache)
-    mock_get_db_conn.reset_mock()
-    mock_get_db_conn.side_effect = Exception("DB error")
-    with patch.dict(os.environ, {"DATABASE_URL": "postgresql://mock_url"}):
-        res = get_prices()
+    mock_get_pool.reset_mock()
+    mock_get_pool.side_effect = Exception("DB error")
+    with patch("run_ingestor.get_async_pool", mock_get_pool), patch.dict(
+        os.environ,
+        {
+            "DATABASE_URL": "postgresql://mock_url",
+            "INGESTOR_API_KEY": "test-key",
+        },
+    ):
+        res = await get_prices(request)
         # Should fallback to local JSON cache
-        assert res == {"AAPL": 150.0}
+        assert res == {"aapl": 150.0}
 
 
 # =====================================================================
@@ -725,6 +784,7 @@ def test_ingestor_delete_uses_configured_retention(mock_get_db_conn, mock_client
         {"DATABASE_URL": "postgresql://mock_url", "LIVE_CANDLES_RETENTION_DAYS": "45"},
     ):
         ingestor = Trading212PriceIngestor(mock_client)
+        ingestor._is_market_open = MagicMock(return_value=True)
         mock_get_db_conn.reset_mock()
         mock_cur.execute.reset_mock()
 

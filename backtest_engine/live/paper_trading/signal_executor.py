@@ -122,6 +122,19 @@ class SignalExecutor:
         return os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true"
 
     @staticmethod
+    def _kill_switch_block_reason() -> Optional[str]:
+        """Return a block reason if the Kill Switch is suspended or unavailable."""
+        try:
+            from backtest_engine.live.kill_switch import get_kill_switch_status
+            status = get_kill_switch_status()
+        except Exception as exc:
+            logger.exception("[SignalExecutor] Kill Switch pre-order check failed closed")
+            return f"Kill Switch unavailable ({type(exc).__name__})"
+        if not status.suspended:
+            return None
+        return f"{status.source}: {status.reason}" if status.reason else status.source
+
+    @staticmethod
     def _round_qty_down(value: Decimal, precision: int) -> Decimal:
         """Round a positive quantity toward zero; never increase an order size."""
         precision = int(precision)
@@ -489,9 +502,11 @@ class SignalExecutor:
         redis_client = get_redis_client()
         
         try:
-            # Fetch broker account summary
+            routing_enabled = self._routing_enabled()
+            # Fetch broker account summary only when real routing is enabled.
+            # In pure paper mode the broker cash must never overwrite paper cash/NAV.
             t212_balance: Optional[Decimal] = None
-            if self.t212_client is not None:
+            if self.t212_client is not None and routing_enabled:
                 try:
                     t212_balance = self._fetch_t212_summary()
                 except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as api_err:
@@ -508,8 +523,8 @@ class SignalExecutor:
                 if row is None:
                     raise PortfolioUpdateError("No balance row found in paper_portfolio_balance for source trading212")
 
-                # Apply Trading 212 balance if fetched
-                if t212_balance is not None:
+                # Apply Trading 212 balance only in routed mode; otherwise keep paper cash.
+                if t212_balance is not None and routing_enabled:
                     cur.execute(
                         "UPDATE paper_portfolio_balance SET paper_cash_balance = %s, last_updated = CURRENT_TIMESTAMP WHERE source = 'trading212'",
                         (t212_balance,)
@@ -731,6 +746,21 @@ class SignalExecutor:
         """Build a collision-free cache key per strategy, asset, timeframe, and params."""
         params_sig = json.dumps(indicator_params or {}, sort_keys=True, default=str)
         return (strategy_name, asset.lower(), timeframe, params_sig)
+
+    @staticmethod
+    def _build_live_bar(last_closed_bar: Any, current_price: Decimal) -> dict:
+        """Return a coherent live OHLC bar anchored on the last closed bar."""
+        live_bar_dict = last_closed_bar.to_dict()
+        live_close = float(current_price)
+        live_bar_dict["close"] = live_close
+        live_bar_dict["high"] = max(
+            float(live_bar_dict.get("high", live_close)), live_close
+        )
+        live_bar_dict["low"] = min(
+            float(live_bar_dict.get("low", live_close)), live_close
+        )
+        live_bar_dict["timestamp"] = datetime.now(timezone.utc)
+        return live_bar_dict
 
     @staticmethod
     def _extract_bar_signals(run_result: Any, last_closed_time: Any) -> Tuple[bool, bool]:
@@ -1400,6 +1430,17 @@ class SignalExecutor:
                         )
                         continue
 
+                    kill_switch_reason = self._kill_switch_block_reason()
+                    if kill_switch_reason:
+                        self.log_evaluation(
+                            strategy_name, asset, timeframe,
+                            price=current_price, signal_type='ENTRY',
+                            signal_triggered=True, status='REJECTED',
+                            fail_reason=f"Kill Switch suspended trading ({kill_switch_reason})",
+                        )
+                        self._last_eval_timestamps.pop(config_id, None)
+                        continue
+
                     # Execute BUY
                     if self._routing_enabled():
                         service = self._get_order_service()
@@ -1610,7 +1651,9 @@ class SignalExecutor:
                 if not trigger_exit:
                     from backtest_engine.broker import BrokerSimulator, BrokerConfig, Position as BrokerPosition
 
-                    sim_key = (strategy_name, asset.lower(), timeframe)
+                    sim_key = self._build_strategy_cache_key(
+                        strategy_name, asset, timeframe, indicator_params
+                    )
                     cached_broker = self._broker_simulators.get(sim_key)
 
                     # A-05: Reuse broker + exit orchestrator if already cached, only update dynamic fields
@@ -1677,12 +1720,7 @@ class SignalExecutor:
                     if exit_rules:
                         # Evaluate exactly once per cycle on a coherent live bar so
                         # ExitRules react intrabar and stateful counters advance once.
-                        live_bar_dict = last_closed_bar.to_dict()
-                        live_close = float(current_price)
-                        live_bar_dict["close"] = live_close
-                        live_bar_dict["high"] = max(float(live_bar_dict.get("high", live_close)), live_close)
-                        live_bar_dict["low"] = min(float(live_bar_dict.get("low", live_close)), live_close)
-                        live_bar_dict["timestamp"] = datetime.now(timezone.utc)
+                        live_bar_dict = self._build_live_bar(last_closed_bar, current_price)
                         live_bar_dict["bar_id"] = last_closed_time
 
                         action = broker.exit_orchestrator.evaluate(live_bar_dict, broker.position)
@@ -1719,10 +1757,21 @@ class SignalExecutor:
                             details={
                                 "qty": float(-qty),
                                 "price": float(current_price),
-                                "current_qty": float(qty),
+                                "current_qty": float(aggregate_qty),
                                 "nav": float(total_nav)
                             }
                         )
+                        continue
+
+                    kill_switch_reason = self._kill_switch_block_reason()
+                    if kill_switch_reason:
+                        self.log_evaluation(
+                            strategy_name, asset, timeframe,
+                            price=current_price, signal_type='EXIT',
+                            signal_triggered=True, status='REJECTED',
+                            fail_reason=f"Kill Switch suspended trading ({kill_switch_reason})",
+                        )
+                        self._last_eval_timestamps.pop(config_id, None)
                         continue
 
                     # Execute SELL

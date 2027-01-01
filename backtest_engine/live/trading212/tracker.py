@@ -1,26 +1,43 @@
+import logging
 import os
+from decimal import Decimal, InvalidOperation
 from typing import List, Dict, Any, Optional
 from backtest_engine.live.trading212.client import Trading212Client
+
+logger = logging.getLogger("papertrader")
+
 
 class Trading212PositionTracker:
     """Position tracker wrapper that excludes micro-positions used for price monitoring."""
 
-    def __init__(self, client: Trading212Client, micro_threshold: Optional[float] = None):
+    def __init__(self, client: Trading212Client, micro_threshold: Optional[Decimal | float | str] = None):
         self.client = client
         if micro_threshold is not None:
-            self.micro_threshold = micro_threshold
+            raw_threshold = micro_threshold
         else:
-            try:
-                self.micro_threshold = float(os.getenv("T212_MICRO_POSITION_THRESHOLD") or os.getenv("T212_BOOTSTRAP_QTY") or "0.2")
-            except (ValueError, TypeError):
-                self.micro_threshold = 0.2
+            raw_threshold = (
+                os.getenv("T212_MICRO_POSITION_THRESHOLD")
+                or os.getenv("T212_BOOTSTRAP_QTY")
+                or "0.2"
+            )
+        try:
+            threshold = (
+                raw_threshold
+                if isinstance(raw_threshold, Decimal)
+                else Decimal(str(raw_threshold))
+            )
+            self.micro_threshold = (
+                threshold if threshold.is_finite() and threshold >= Decimal("0") else Decimal("0.2")
+            )
+        except (InvalidOperation, ValueError, TypeError):
+            self.micro_threshold = Decimal("0.2")
 
     def get_real_positions(self) -> List[Dict[str, Any]]:
         """Retrieves open positions from Trading 212 and filters out micro-positions."""
         try:
             positions = self.client.get_positions()
         except Exception as e:
-            print(f"[PositionTracker] Error fetching positions: {e}")
+            logger.warning("[PositionTracker] Error fetching positions: %s", e)
             raise e
 
         real_positions = []
@@ -36,7 +53,7 @@ class Trading212PositionTracker:
         try:
             positions = self.client.get_positions()
         except Exception as e:
-            print(f"[PositionTracker] Error fetching positions: {e}")
+            logger.warning("[PositionTracker] Error fetching positions: %s", e)
             raise e
 
         micro_positions = []
@@ -52,12 +69,13 @@ class Trading212PositionTracker:
             return False
 
         try:
-            qty = float(quantity)
-        except (ValueError, TypeError):
+            qty = Decimal(str(quantity))
+        except (InvalidOperation, ValueError, TypeError):
             return False
 
         # 1. Quantity-based check
-        if qty <= self.micro_threshold + 1e-9:
+        threshold = self.micro_threshold
+        if qty <= threshold + Decimal("1e-9"):
             return True
 
         # 2. Value-based check (under 2.0 units of account currency)
@@ -66,9 +84,9 @@ class Trading212PositionTracker:
             val = wallet_impact.get("currentValue")
             if val is not None:
                 try:
-                    if float(val) < 2.0:
+                    if Decimal(str(val)) < Decimal("2.0"):
                         return True
-                except (ValueError, TypeError):
+                except (InvalidOperation, ValueError, TypeError):
                     pass
 
         return False

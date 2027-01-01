@@ -90,7 +90,7 @@ class Trading212Client:
         self.auth = HTTPBasicAuth(self.config.api_key_id, self.config.api_secret)
         self.headers = {"Content-Type": "application/json"}
 
-        self._last_call_times: Dict[str, float] = {}
+        self._next_call_times: Dict[str, float] = {}
         self._throttle_lock = threading.Lock()
 
         self._endpoint_delays = {
@@ -101,17 +101,28 @@ class Trading212Client:
             "/equity/account/summary": 5.0,
             "/equity/orders": 5.0,
             "/equity/orders/market": 1.2,
+            "/equity/orders/{id}": 0.25,
         }
 
+    @staticmethod
+    def _throttle_key(endpoint: str) -> str:
+        if endpoint == "/equity/orders/market":
+            return endpoint
+        if endpoint.startswith("/equity/orders/"):
+            return "/equity/orders/{id}"
+        return endpoint
+
     def _throttle(self, endpoint: str) -> None:
-        """Enforces client-side rate limits to prevent 429s."""
+        """Reserve a per-endpoint slot without holding the lock during sleep."""
+        key = self._throttle_key(endpoint)
+        delay = self._endpoint_delays.get(key, 1.0)
         with self._throttle_lock:
-            min_delay = self._endpoint_delays.get(endpoint, 1.0)
-            last_call = self._last_call_times.get(endpoint, 0.0)
-            elapsed = time.time() - last_call
-            if elapsed < min_delay:
-                time.sleep(min_delay - elapsed)
-            self._last_call_times[endpoint] = time.time()
+            now = time.monotonic()
+            scheduled = max(now, self._next_call_times.get(key, now))
+            self._next_call_times[key] = scheduled + delay
+        wait = scheduled - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
 
     def _request(
         self,
@@ -221,6 +232,8 @@ class Trading212Client:
                     fill = item.get("fill") if isinstance(item.get("fill"), dict) else {}
                     if fill.get("price") is not None:
                         order_copy["_fill_price"] = fill["price"]
+                    if fill.get("quantity") is not None:
+                        order_copy["_fill_quantity"] = fill["quantity"]
                     return order_copy
             next_path = page.get("nextPagePath") if isinstance(page, dict) else None
             if not next_path:
@@ -270,26 +283,34 @@ class Trading212Client:
         return report
 
     def _get_instrument_currency(self, ticker: str) -> Optional[str]:
-        """Tries to find the currency of a ticker from cached instruments data."""
+        """Read the instrument currency from the local cache only.
+
+        Order routing must never trigger a metadata refresh on the critical path:
+        ``/equity/metadata/instruments`` is throttled to one call every 50 seconds
+        and must not delay order placement or emergency cancellations. A missing
+        cache entry fails closed at the caller.
+        """
         cache_paths = ["/tmp/t212_instruments.json", "/tmp/instruments.json"]
         for path in cache_paths:
-            if os.path.exists(path):
-                try:
-                    with open(path, "r") as f:
-                        instruments = json.load(f)
-                        for inst in instruments:
-                            if inst.get("ticker", "").lower() == ticker.lower():
-                                return inst.get("currencyCode")
-                except Exception as exc:
-                    logger.warning("[Trading212Client] Failed to read cached instrument currency from %s: %s", path, exc)
-
-        try:
-            instruments = self.get_instruments()
-            for inst in instruments:
-                if inst.get("ticker", "").lower() == ticker.lower():
-                    return inst.get("currencyCode")
-        except Exception as exc:
-            logger.warning("[Trading212Client] Failed to fetch instrument currency via API: %s", exc)
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    instruments = json.load(f)
+                if not isinstance(instruments, list):
+                    continue
+                for inst in instruments:
+                    if not isinstance(inst, dict):
+                        continue
+                    if str(inst.get("ticker", "")).lower() == ticker.lower():
+                        currency = inst.get("currencyCode")
+                        return str(currency).upper() if currency else None
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning(
+                    "[Trading212Client] Failed to read cached instrument currency from %s: %s",
+                    path,
+                    exc,
+                )
         return None
 
     def _order_lock_key(self, ticker: str) -> str:
@@ -358,7 +379,9 @@ class Trading212Client:
         for order in pending:
             if not isinstance(order, dict):
                 continue
-            self._collect_matching_candidate(candidates, order, ticker, side, abs_quantity, earliest, fill_price=None)
+            self._collect_matching_candidate(
+                candidates, order, ticker, side, abs_quantity, earliest, fill_price=None, fill_quantity=None
+            )
 
         cursor = None
         for _ in range(5):
@@ -389,8 +412,16 @@ class Trading212Client:
                     stop_paging = True
                     break
                 fill_price = fill.get("price")
+                fill_quantity = fill.get("quantity")
                 self._collect_matching_candidate(
-                    candidates, order, ticker, side, abs_quantity, earliest, fill_price=fill_price
+                    candidates,
+                    order,
+                    ticker,
+                    side,
+                    abs_quantity,
+                    earliest,
+                    fill_price=fill_price,
+                    fill_quantity=fill_quantity,
                 )
             if stop_paging:
                 break
@@ -416,6 +447,7 @@ class Trading212Client:
         abs_quantity: Decimal,
         earliest: datetime,
         fill_price: Any,
+        fill_quantity: Any = None,
     ) -> None:
         order_ticker = str(order.get("ticker") or order.get("instrument", {}).get("ticker") or "")
         if order_ticker.lower() != ticker.lower():
@@ -434,6 +466,8 @@ class Trading212Client:
         order_copy = dict(order)
         if fill_price is not None:
             order_copy["_fill_price"] = fill_price
+        if fill_quantity is not None:
+            order_copy["_fill_quantity"] = fill_quantity
         oid = order.get("id") or order.get("orderId")
         candidates[oid if oid is not None else id(order_copy)] = order_copy
 
@@ -453,8 +487,13 @@ class Trading212Client:
             filled = abs(Decimal(str(raw_filled))) if raw_filled is not None else Decimal("0")
         except (InvalidOperation, TypeError, ValueError):
             filled = Decimal("0")
+        requested_abs = abs(requested_qty)
         if status == "FILLED" and filled <= 0:
-            filled = abs(requested_qty)
+            filled = requested_abs
+        # Broker-confirmed executed quantity can never exceed the requested size.
+        if filled > requested_abs:
+            filled = requested_abs
+        remaining = max(Decimal("0"), requested_abs - filled)
 
         fill_price = order.get("_fill_price")
         fill_price_is_estimate = False
@@ -463,6 +502,8 @@ class Trading212Client:
         if fill_price is None:
             fill_price = fallback_price
             fill_price_is_estimate = fill_price is not None
+        if fill_price is not None:
+            fill_price = _as_decimal(fill_price, "fill_price")
 
         if status in ("CANCELLED", "REJECTED", "REPLACED"):
             # A terminal rejection with no fill is not a success.
@@ -475,6 +516,13 @@ class Trading212Client:
             normalized_status = "PENDING"
         else:
             normalized_status = status or "UNKNOWN"
+        if (
+            normalized_status == "FILLED"
+            and Decimal("0") < filled < requested_abs
+        ):
+            # The broker advertises a terminal order but only part of the
+            # requested quantity was actually filled.
+            normalized_status = "PARTIALLY_FILLED"
 
         result: Dict[str, Any] = {
             "id": order.get("id") or order.get("orderId"),
@@ -482,40 +530,189 @@ class Trading212Client:
             "currency": order.get("currency"),
             "status": normalized_status,
             "broker_status": status or "UNKNOWN",
-            "requested_quantity": float(requested_qty),
-            "quantity": float(requested_qty),
-            "filled_quantity": float(filled),
-            "fill_price": float(fill_price) if fill_price is not None else None,
+            "requested_quantity": requested_qty,
+            # ``quantity`` is the confirmed executed size; remaining quantity is
+            # exposed explicitly and never re-submitted blindly.
+            "quantity": filled,
+            "filled_quantity": filled,
+            "remaining_quantity": remaining,
+            "fill_price": fill_price if fill_price is not None else None,
             "fill_price_is_estimate": fill_price_is_estimate,
             "reconciled": reconciled,
         }
         return result
 
     def _enrich_fill_price(self, result: Dict[str, Any]) -> Dict[str, Any]:
-        if result.get("fill_price") is not None and not result.get("fill_price_is_estimate"):
-            return result
         order_id = result.get("id")
         if order_id in (None, ""):
             return result
+        needs_price = result.get("fill_price") is None or result.get("fill_price_is_estimate")
+        current_filled = result.get("filled_quantity", Decimal("0"))
+        needs_quantity = current_filled <= Decimal("0")
+        if not needs_price and not needs_quantity:
+            return result
         try:
-            response = self._request("GET", "/equity/history/orders", params={"limit": 50})
-            page = response.json()
-            for item in page.get("items", []) if isinstance(page, dict) else []:
-                order = item.get("order") if isinstance(item.get("order"), dict) else item
-                if str(order.get("id")) == str(order_id):
-                    fill = item.get("fill") if isinstance(item.get("fill"), dict) else {}
-                    if fill.get("price") is not None:
-                        result["fill_price"] = float(fill["price"])
-                        result["fill_price_is_estimate"] = False
-                    break
-        except Exception as exc:
-            logger.warning("[Trading212Client] Unable to enrich fill price for order %s: %s", order_id, exc)
+            history = self.find_order_by_id_history(str(order_id))
+            if not history:
+                return result
+            if history.get("_fill_price") is not None and needs_price:
+                result["fill_price"] = _as_decimal(history["_fill_price"], "fill_price")
+                result["fill_price_is_estimate"] = False
+            history_qty_raw = history.get("_fill_quantity")
+            if history_qty_raw is None:
+                history_qty_raw = history.get("filledQuantity")
+            if history_qty_raw is not None:
+                requested_abs = abs(
+                    _as_decimal(result.get("requested_quantity", 0), "requested_quantity")
+                )
+                history_filled = abs(_as_decimal(history_qty_raw, "fill_quantity"))
+                if requested_abs > 0:
+                    history_filled = min(history_filled, requested_abs)
+                if needs_quantity or history_filled > abs(current_filled):
+                    result["filled_quantity"] = history_filled
+                    result["quantity"] = history_filled
+                    result["remaining_quantity"] = max(Decimal("0"), requested_abs - history_filled)
+                    if (
+                        result.get("status") == "FILLED"
+                        and Decimal("0") < history_filled < requested_abs
+                    ):
+                        result["status"] = "PARTIALLY_FILLED"
+        except (Trading212ExecutionError, ValueError, TypeError) as exc:
+            logger.warning("[Trading212Client] Unable to enrich fill details for order %s: %s", order_id, exc)
         return result
+
+    def place_bootstrap_market_order(
+        self,
+        ticker: str,
+        quantity: Any,
+        *,
+        max_quantity: Optional[Decimal] = None,
+        reference_price: Optional[Decimal] = None,
+        max_notional: Optional[Decimal] = None,
+        require_lock: bool = False,
+    ) -> Dict[str, Any]:
+        """Place a capped micro BUY used only to open monitoring positions.
+
+        Bootstrap deliberately bypasses paper accounts and live price tables
+        because those are populated precisely by the positions it creates. It
+        keeps the currency guard, per-instrument lock, micro caps and no-blind-
+        retry semantics of normal execution.
+        """
+        from backtest_engine.live.connection import get_redis_client
+
+        dec_qty = _as_decimal(quantity, "quantity")
+        if dec_qty <= Decimal("0"):
+            raise Trading212ExecutionError("Bootstrap quantity must be strictly positive")
+        if max_quantity is not None:
+            max_qty_dec = _as_decimal(max_quantity, "max_quantity")
+            if dec_qty > max_qty_dec:
+                raise Trading212ExecutionError(
+                    f"Bootstrap quantity {dec_qty} exceeds configured cap {max_qty_dec} for {ticker}"
+                )
+        if reference_price is not None and max_notional is not None:
+            ref_price = _as_decimal(reference_price, "reference_price")
+            cap_notional = _as_decimal(max_notional, "max_notional")
+            if ref_price <= Decimal("0"):
+                raise Trading212ExecutionError("Bootstrap reference price must be strictly positive")
+            if dec_qty * ref_price > cap_notional:
+                raise Trading212ExecutionError(
+                    f"Bootstrap notional {dec_qty * ref_price} exceeds configured cap {cap_notional} for {ticker}"
+                )
+
+        account_currency = os.getenv("T212_ACCOUNT_CURRENCY", "EUR").upper()
+        inst_currency = self._get_instrument_currency(ticker)
+        if inst_currency is None:
+            raise Trading212ExecutionError(
+                f"[T212] Unable to verify instrument currency for {ticker}; refusing bootstrap order."
+            )
+        if inst_currency.upper() != account_currency:
+            raise Trading212ExecutionError(
+                f"[T212] Currency mismatch: {ticker} is denominated in {inst_currency}, "
+                f"but account currency is {account_currency}. Bootstrap order rejected."
+            )
+
+        redis_client = None
+        try:
+            redis_client = get_redis_client()
+        except Exception as exc:
+            if require_lock:
+                raise Trading212ExecutionError(f"Redis order lock unavailable: {exc}") from exc
+            logger.warning("[Trading212Client] Bootstrap Redis unavailable: %s", exc)
+
+        lock_key = self._order_lock_key(ticker)
+        lock_acquired = False
+        lock_token = uuid.uuid4().hex
+        if redis_client:
+            try:
+                lock_acquired = bool(
+                    redis_client.set(lock_key, lock_token, ex=self.LOCK_TTL_SECONDS, nx=True)
+                )
+            except Exception as exc:
+                if require_lock:
+                    raise Trading212ExecutionError(f"Redis order lock failed: {exc}") from exc
+                logger.warning("[Trading212Client] Bootstrap Redis lock error: %s", exc)
+        if require_lock and not redis_client:
+            raise Trading212ExecutionError("Redis is unavailable; refusing bootstrap order without lock")
+        if redis_client and not lock_acquired:
+            raise Trading212DuplicateOrderError(f"Concurrent bootstrap order in progress for {ticker}")
+
+        try:
+            started_at = datetime.now(timezone.utc)
+            payload = {"ticker": ticker, "quantity": float(dec_qty)}
+            try:
+                response = self._request(
+                    "POST",
+                    "/equity/orders/market",
+                    json_data=payload,
+                    max_retries=1,
+                )
+                order = response.json() if response.content else {}
+                result = self._normalize_order_result(
+                    order, dec_qty, fallback_price=reference_price
+                )
+                if result["status"] in ("FILLED", "PARTIALLY_FILLED"):
+                    result = self._enrich_fill_price(result)
+                return result
+            except requests.exceptions.HTTPError as exc:
+                response = getattr(exc, "response", None)
+                status_code = response.status_code if response is not None else None
+                if status_code is not None and status_code < 500 and status_code != 429:
+                    setattr(exc, "t212_detail", _parse_400_detail(exc) or {})
+                    raise
+                matched = self._find_matching_order(ticker, "BUY", dec_qty, started_at)
+                if matched is not None:
+                    result = self._normalize_order_result(
+                        matched, dec_qty, reconciled=True, fallback_price=reference_price
+                    )
+                    if result["status"] in ("FILLED", "PARTIALLY_FILLED"):
+                        result = self._enrich_fill_price(result)
+                    return result
+                raise Trading212OrderUncertainError(
+                    f"Bootstrap order BUY {ticker} outcome unknown after {exc}; no duplicate retry attempted"
+                ) from exc
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                matched = self._find_matching_order(ticker, "BUY", dec_qty, started_at)
+                if matched is not None:
+                    result = self._normalize_order_result(
+                        matched, dec_qty, reconciled=True, fallback_price=reference_price
+                    )
+                    if result["status"] in ("FILLED", "PARTIALLY_FILLED"):
+                        result = self._enrich_fill_price(result)
+                    return result
+                raise Trading212OrderUncertainError(
+                    f"Bootstrap order BUY {ticker} outcome unknown after {exc}; no duplicate retry attempted"
+                ) from exc
+        finally:
+            if redis_client and lock_acquired:
+                try:
+                    redis_client.delete(lock_key)
+                except Exception as de:
+                    logger.warning("[Trading212Client] Failed to release lock %s: %s", lock_key, de)
 
     def place_market_order(
         self,
         ticker: str,
-        quantity: float,
+        quantity: Any,
         client_order_id: Optional[str] = None,
         *,
         reference_price: Optional[Decimal] = None,
@@ -556,13 +753,23 @@ class Trading212Client:
             current_nav = db_nav if current_nav is None else current_nav
             price = db_price if price is None else price
             current_position_qty = db_qty if current_position_qty is None else current_position_qty
+        price = _as_decimal(price, "price") if price is not None else None
+        current_nav = _as_decimal(current_nav, "current_nav") if current_nav is not None else None
+        current_position_qty = (
+            _as_decimal(current_position_qty, "current_position_qty")
+            if current_position_qty is not None
+            else None
+        )
+        qty_sign = "BUY" if dec_qty > 0 else "SELL"
         if price is None or price <= Decimal("0"):
-            qty_sign = "BUY" if dec_qty > 0 else "SELL"
             raise PreTradeControlError(f"Fresh positive price is required before {qty_sign} for {ticker}")
         if current_nav is None or current_nav <= Decimal("0"):
             raise PreTradeControlError("Fresh positive NAV is required")
-        if reference_price is None:
-            reference_price = price
+        reference_price = _as_decimal(reference_price, "reference_price") if reference_price is not None else None
+        if reference_price is None or reference_price <= Decimal("0"):
+            raise PreTradeControlError(
+                f"Fresh independent reference price is required before {qty_sign} for {ticker}"
+            )
 
         ptc = PreTradeController()
         ptc.check_limits(
@@ -633,9 +840,10 @@ class Trading212Client:
                         "ticker": ticker,
                         "status": "SKIPPED",
                         "broker_status": "NO_POSITION",
-                        "requested_quantity": float(dec_qty),
-                        "quantity": 0.0,
-                        "filled_quantity": 0.0,
+                        "requested_quantity": dec_qty,
+                        "quantity": Decimal("0"),
+                        "filled_quantity": Decimal("0"),
+                        "remaining_quantity": abs(dec_qty),
                         "fill_price": None,
                         "reconciled": False,
                         "comment": "No broker position to sell",

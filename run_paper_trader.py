@@ -58,7 +58,11 @@ def setup_siem_logging():
         handler = logging.FileHandler(log_path, encoding="utf-8")
     except (PermissionError, FileNotFoundError):
         fallback_path = "./trading_audit.log"
-        print(f"[SECURITY] Permission denied or directory missing for {log_path}. Falling back to: {fallback_path}")
+        logger.warning(
+            "[SECURITY] Permission denied or directory missing for %s. Falling back to: %s",
+            log_path,
+            fallback_path,
+        )
         handler = logging.FileHandler(fallback_path, encoding="utf-8")
 
     handler.setFormatter(JSONFormatter())
@@ -426,8 +430,13 @@ kill_switch_listener = None
 async def lifespan(app: FastAPI):
     global background_task, keepalive_task, engine, kill_switch_listener
 
+    # Fail fast on invalid Trading 212 environment or failsafe hash mismatch.
+    from backtest_engine.live.trading212.config import ensure_t212_startup_safe
+    routing_enabled = os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true"
+    ensure_t212_startup_safe(require_credentials=routing_enabled)
+
     # Run DB schema check/seed
-    print("[PaperTrader] Initializing database...")
+    logger.info("[PaperTrader] Initializing database...")
     await asyncio.to_thread(init_db)
 
     # Initialize asyncpg pool for async API endpoints
@@ -436,7 +445,7 @@ async def lifespan(app: FastAPI):
     if db_url:
         await init_async_pool(db_url)
     else:
-        print("[PaperTrader] WARNING: DATABASE_URL not set, asyncpg pool not initialized.")
+        logger.warning("[PaperTrader] DATABASE_URL not set, asyncpg pool not initialized.")
 
     # Initialize engine if not already initialized
     if engine is None:
@@ -452,14 +461,14 @@ async def lifespan(app: FastAPI):
         background_task = asyncio.create_task(
             engine.start_loop_async(interval_seconds=polling_interval)
         )
-        print("[PaperTrader] Started background async engine task.")
+        logger.info("[PaperTrader] Started background async engine task.")
 
     # Start database keep-alive heartbeat task
     from backtest_engine.live.connection import run_postgres_keep_alive_task
     keepalive_task = asyncio.create_task(
         run_postgres_keep_alive_task()
     )
-    print("[PaperTrader] Started background async PostgreSQL keep-alive task.")
+    logger.info("[PaperTrader] Started background async PostgreSQL keep-alive task.")
 
     yield
 
@@ -477,13 +486,13 @@ async def lifespan(app: FastAPI):
             await keepalive_task
         except asyncio.CancelledError:
             pass
-        print("[PaperTrader] Stopped background async PostgreSQL keep-alive task.")
+        logger.info("[PaperTrader] Stopped background async PostgreSQL keep-alive task.")
     if background_task is not None:
         try:
             await background_task
         except asyncio.CancelledError:
             pass
-    print("[PaperTrader] Stopped background async engine task.")
+    logger.info("[PaperTrader] Stopped background async engine task.")
 
 
 # Initialize app
@@ -576,7 +585,7 @@ def main():
             "FORWARDED_ALLOW_IPS='*' is forbidden in production: configure trusted reverse-proxy IPs."
         )
 
-    print(f"[PaperTrader] Starting Paper Trading Web Server on {host}:{port}...")
+    logger.info("[PaperTrader] Starting Paper Trading Web Server on %s:%s...", host, port)
     uvicorn.run(app, host=host, port=port, log_level="info",
                 proxy_headers=True, forwarded_allow_ips=forwarded_allow_ips)
 

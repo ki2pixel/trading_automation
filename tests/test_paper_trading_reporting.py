@@ -315,9 +315,9 @@ def test_grouping_and_holding_distribution():
     grouped = group_by_setup(trades)
     buckets = holding_distribution(trades)
 
-    # Then: deux setups de deux trades, durées rangées par tranche
-    assert len(grouped[("NVO", "momentum_based_zigzag")]) == 2
-    assert len(grouped[("SAP", "momentum_based_zigzag")]) == 2
+    # Then: deux setups de deux trades normalisés en minuscules, durées rangées par tranche
+    assert len(grouped[("nvo", "momentum_based_zigzag")]) == 2
+    assert len(grouped[("sap", "momentum_based_zigzag")]) == 2
     assert buckets["<= 15 min"] == 1
     assert buckets["15 min a 2 h"] == 1
     assert buckets["2 h a 1 j"] == 1

@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import os
 import ssl
 import psycopg2
@@ -7,6 +9,8 @@ import redis
 import threading
 from typing import Generator, Optional, Any, Union
 from urllib.parse import urlparse, parse_qs
+
+logger = logging.getLogger("papertrader")
 
 __all__ = [
     "init_async_pool",
@@ -60,7 +64,8 @@ def _build_asyncpg_ssl(dsn: str) -> Union[ssl.SSLContext, bool]:
                 "DB_SSL_CA is required when DB_SSL_CERT and DB_SSL_KEY are configured "
                 "(mTLS authentication requires server certificate verification)."
             )
-        ctx.check_hostname = False
+        # Preserve hostname verification unless verify-ca/require explicitly disables it.
+        ctx.check_hostname = sslmode not in ("verify-ca", "require")
         return ctx
 
     if sslmode in ("require", "verify-ca", "verify-full"):
@@ -108,10 +113,13 @@ async def init_async_pool(dsn: str, min_size: int = 2, max_size: int = 10) -> An
         command_timeout=command_timeout,
         max_inactive_connection_lifetime=inactive_lifetime,
     )
-    print(
-        f"[ConnectionManager] asyncpg Pool initialized "
-        f"(min={min_sz}, max={max_sz}, ssl={ssl_ctx is not False}, "
-        f"timeout={connect_timeout}s, command_timeout={command_timeout}s)"
+    logger.info(
+        "[ConnectionManager] asyncpg Pool initialized (min=%s, max=%s, ssl=%s, timeout=%ss, command_timeout=%ss)",
+        min_sz,
+        max_sz,
+        ssl_ctx is not False,
+        connect_timeout,
+        command_timeout,
     )
     return _async_pool
 
@@ -131,10 +139,37 @@ async def close_async_pool() -> None:
     if _async_pool is not None:
         await _async_pool.close()
         _async_pool = None
-        print("[ConnectionManager] asyncpg Pool closed.")
+        logger.info("[ConnectionManager] asyncpg Pool closed.")
 
 _db_pool_lock = threading.Lock()
 _db_pool_semaphore: Optional[threading.Semaphore] = None
+
+
+def _build_psycopg_ssl_params(dsn: str) -> dict[str, Any]:
+    """Build psycopg2 TLS keyword arguments consistent with asyncpg/mTLS settings."""
+    cert = os.getenv("DB_SSL_CERT")
+    key = os.getenv("DB_SSL_KEY")
+    ca = os.getenv("DB_SSL_CA")
+    qs = parse_qs(urlparse(dsn).query)
+    dsn_mode = qs.get("sslmode", [None])[0]
+    if not any((cert, key, ca)):
+        return {}
+
+    if bool(cert) != bool(key):
+        raise ValueError("DB_SSL_CERT and DB_SSL_KEY must both be configured for PostgreSQL mTLS.")
+    if not ca:
+        raise ValueError(
+            "DB_SSL_CA is required when PostgreSQL TLS client certificates are configured."
+        )
+    params: dict[str, Any] = {
+        "sslmode": dsn_mode or "verify-full",
+        "sslrootcert": ca,
+    }
+    if cert and key:
+        params["sslcert"] = cert
+        params["sslkey"] = key
+    return params
+
 
 def get_db_pool() -> Optional[pool.ThreadedConnectionPool]:
     global _db_pool, _db_pool_semaphore
@@ -151,6 +186,7 @@ def get_db_pool() -> Optional[pool.ThreadedConnectionPool]:
                         keepalives_idle = int(os.getenv("DB_KEEPALIVES_IDLE", "30"))
                         keepalives_interval = int(os.getenv("DB_KEEPALIVES_INTERVAL", "10"))
                         keepalives_count = int(os.getenv("DB_KEEPALIVES_COUNT", "3"))
+                        ssl_params = _build_psycopg_ssl_params(db_url)
                         _db_pool = pool.ThreadedConnectionPool(
                             min_conn,
                             max_conn,
@@ -161,16 +197,25 @@ def get_db_pool() -> Optional[pool.ThreadedConnectionPool]:
                             keepalives_interval=keepalives_interval,
                             keepalives_count=keepalives_count,
                             options=f"-c statement_timeout={statement_timeout_ms}",
+                            **ssl_params,
                         )
                         _db_pool_semaphore = threading.Semaphore(max_conn)
-                        print(
-                            f"[ConnectionManager] PostgreSQL ThreadedConnectionPool initialized "
-                            f"(min={min_conn}, max={max_conn}, connect_timeout={connect_timeout}s, "
-                            f"statement_timeout={statement_timeout_ms}ms, "
-                            f"keepalives={keepalives_idle}/{keepalives_interval}x{keepalives_count})"
+                        logger.info(
+                            "[ConnectionManager] PostgreSQL ThreadedConnectionPool initialized "
+                            "(min=%s, max=%s, connect_timeout=%ss, statement_timeout=%sms, keepalives=%s/%sx%s)",
+                            min_conn,
+                            max_conn,
+                            connect_timeout,
+                            statement_timeout_ms,
+                            keepalives_idle,
+                            keepalives_interval,
+                            keepalives_count,
                         )
                     except Exception as e:
-                        print(f"[ConnectionManager] Failed to initialize PostgreSQL pool: {e}")
+                        logger.error(
+                            "[ConnectionManager] Failed to initialize PostgreSQL pool (%s).",
+                            type(e).__name__,
+                        )
     return _db_pool
 
 @contextmanager
@@ -259,7 +304,7 @@ def _is_upstash_quota_exhausted(redis_url: str, api_key: str, email: str) -> boo
         return False
 
     if not email or not api_key:
-        print("[UpstashAPI] Missing email or API key, skipping Upstash API check.")
+        logger.info("[UpstashAPI] Missing email or API key, skipping Upstash API check.")
         return False
 
     import urllib.request
@@ -267,10 +312,11 @@ def _is_upstash_quota_exhausted(redis_url: str, api_key: str, email: str) -> boo
     import json
     import base64
 
+    host = "unknown"
     try:
         parsed_url = urllib.parse.urlparse(redis_url)
-        host = parsed_url.hostname
-        if not host:
+        host = parsed_url.hostname or "unknown"
+        if host == "unknown":
             return False
 
         # Get database list
@@ -290,12 +336,12 @@ def _is_upstash_quota_exhausted(redis_url: str, api_key: str, email: str) -> boo
                 db_limit = db.get("db_request_limit", 0)
                 db_state = db.get("state", "active")
                 if db_state == "suspended":
-                    print(f"[UpstashAPI] Database {db_endpoint} is suspended.")
+                    logger.warning("[UpstashAPI] Database host %s is suspended.", host)
                     return True
                 break
 
         if not db_id:
-            print(f"[UpstashAPI] Could not find database matching host {host} in Upstash account.")
+            logger.warning("[UpstashAPI] Could not find database matching host %s in Upstash account.", host)
             return False
 
         if db_limit <= 0:
@@ -309,11 +355,11 @@ def _is_upstash_quota_exhausted(redis_url: str, api_key: str, email: str) -> boo
             stats = json.loads(response.read())
 
         monthly_requests = stats.get("total_monthly_requests", 0)
-        print(f"[UpstashAPI] Database host {host} usage: {monthly_requests}/{db_limit} requests.")
+        logger.info("[UpstashAPI] Database host %s usage: %s/%s requests.", host, monthly_requests, db_limit)
         return monthly_requests >= db_limit
 
     except Exception as e:
-        print(f"[UpstashAPI] Error querying Upstash API for host {host}: {type(e).__name__}: {e}")
+        logger.warning("[UpstashAPI] Error querying Upstash API for host %s: %s", host, type(e).__name__)
         return False
 
 
@@ -323,7 +369,8 @@ class FailoverPipeline:
         self._failover_client = failover_client
         self._args = args
         self._kwargs = kwargs
-        self._active_pipeline = self._failover_client._active_client.pipeline(*args, **kwargs)
+        self._pipeline_client = self._failover_client._active_client
+        self._active_pipeline = self._pipeline_client.pipeline(*args, **kwargs)
         self._commands: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
 
     def __enter__(self) -> "FailoverPipeline":
@@ -340,21 +387,26 @@ class FailoverPipeline:
                 try:
                     return attr(*args, **kwargs)
                 except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError) as e:
-                    if not self._failover_client._is_failed_over and self._failover_client._secondary_client:
+                    if (
+                        self._pipeline_client is not self._failover_client._secondary_client
+                        and self._failover_client._secondary_client is not None
+                    ):
+                        # _failover is idempotent under its lock: if another thread already
+                        # switched to secondary we simply replay on the new active client.
                         self._failover_client._failover(e)
-                        self._active_pipeline = self._failover_client._active_client.pipeline(*self._args, **self._kwargs)
-                        for cmd_name, cmd_args, cmd_kwargs in self._commands:
-                            getattr(self._active_pipeline, cmd_name)(*cmd_args, **cmd_kwargs)
+                        self._rebuild_and_replay()
                         return self._active_pipeline.execute(*args, **kwargs)
                     raise
                 except redis.exceptions.ResponseError as e:
                     err_msg = str(e).lower()
                     is_quota_error = any(keyword in err_msg for keyword in ("quota", "limit", "max"))
-                    if is_quota_error and not self._failover_client._is_failed_over and self._failover_client._secondary_client:
+                    if (
+                        is_quota_error
+                        and self._pipeline_client is not self._failover_client._secondary_client
+                        and self._failover_client._secondary_client is not None
+                    ):
                         self._failover_client._failover(e)
-                        self._active_pipeline = self._failover_client._active_client.pipeline(*self._args, **self._kwargs)
-                        for cmd_name, cmd_args, cmd_kwargs in self._commands:
-                            getattr(self._active_pipeline, cmd_name)(*cmd_args, **cmd_kwargs)
+                        self._rebuild_and_replay()
                         return self._active_pipeline.execute(*args, **kwargs)
                     raise
             return wrapper
@@ -367,85 +419,79 @@ class FailoverPipeline:
 
         return attr
 
+    def _rebuild_and_replay(self) -> None:
+        """Rebuild the pipeline on the current active client and replay recorded commands."""
+        self._pipeline_client = self._failover_client._active_client
+        self._active_pipeline = self._pipeline_client.pipeline(*self._args, **self._kwargs)
+        for cmd_name, cmd_args, cmd_kwargs in self._commands:
+            getattr(self._active_pipeline, cmd_name)(*cmd_args, **cmd_kwargs)
+
+
+def _redact_redis_url(url: str) -> str:
+    """Return a credential-free Redis URL representation for logs."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or "redis"
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://{host}{port}"
+    except Exception:
+        return "redis://<redacted>"
+
+
+def _redis_connection_kwargs(
+    url: str,
+    *,
+    secondary: bool = False,
+    async_client: bool = False,
+) -> dict[str, Any]:
+    """Build credential and mTLS aware client kwargs for primary or secondary Redis."""
+    pool_max = int(os.getenv("REDIS_POOL_MAX", "40"))
+    suffix = "_2" if secondary else ""
+    user = os.getenv(f"REDIS_USER{suffix}") or os.getenv("REDIS_USER")
+    password = os.getenv(f"REDIS_PASSWORD{suffix}") or os.getenv("REDIS_PASSWORD")
+
+    timeout = NETWORK_TIMEOUT_DEFAULT if async_client else 5
+    kwargs: dict[str, Any] = {
+        "decode_responses": True,
+        "max_connections": pool_max,
+        "socket_timeout": timeout,
+        "socket_connect_timeout": timeout,
+        "retry_on_timeout": True,
+    }
+    if async_client:
+        kwargs["socket_keepalive"] = True
+        kwargs["health_check_interval"] = 30
+    if user:
+        kwargs["username"] = user
+    if password:
+        kwargs["password"] = password
+
+    if url.startswith("rediss://"):
+        cert = os.getenv(f"REDIS_SSL_CERT{suffix}") or os.getenv("REDIS_SSL_CERT")
+        key = os.getenv(f"REDIS_SSL_KEY{suffix}") or os.getenv("REDIS_SSL_KEY")
+        ca = os.getenv(f"REDIS_SSL_CA{suffix}") or os.getenv("REDIS_SSL_CA")
+        if cert and key:
+            kwargs["ssl_certfile"] = cert
+            kwargs["ssl_keyfile"] = key
+        if ca:
+            kwargs["ssl_ca_certs"] = ca
+            kwargs["ssl_cert_reqs"] = "required"
+    return kwargs
+
 
 class FailoverRedisClient:
     """Wrapper that proxies calls to active Redis database and transparently fails over to secondary client."""
     def __init__(self, primary_url: str, secondary_url: Optional[str] = None) -> None:
         self._primary_url = primary_url
         self._secondary_url = secondary_url
-        
-        pool_max = int(os.getenv("REDIS_POOL_MAX", "40"))
-        redis_user = os.getenv("REDIS_USER")
-        redis_password = os.getenv("REDIS_PASSWORD")
-        redis_user_2 = os.getenv("REDIS_USER_2")
-        redis_password_2 = os.getenv("REDIS_PASSWORD_2")
-        
-        # mTLS support
-        redis_ssl_cert = os.getenv("REDIS_SSL_CERT")
-        redis_ssl_key = os.getenv("REDIS_SSL_KEY")
-        redis_ssl_ca = os.getenv("REDIS_SSL_CA")
-        
-        primary_kwargs = {
-            "decode_responses": True,
-            "max_connections": pool_max,
-            "socket_timeout": 5,
-            "socket_connect_timeout": 5,
-            "retry_on_timeout": True
-        }
-        if redis_user:
-            primary_kwargs["username"] = redis_user
-        if redis_password:
-            primary_kwargs["password"] = redis_password
-            
-        if primary_url.startswith("rediss://"):
-            if redis_ssl_cert and redis_ssl_key:
-                primary_kwargs["ssl_certfile"] = redis_ssl_cert
-                primary_kwargs["ssl_keyfile"] = redis_ssl_key
-            if redis_ssl_ca:
-                primary_kwargs["ssl_ca_certs"] = redis_ssl_ca
-                primary_kwargs["ssl_cert_reqs"] = "required"
-            
-        self._primary_client = redis.Redis.from_url(
-            primary_url,
-            **primary_kwargs
-        )
+
+        primary_kwargs = _redis_connection_kwargs(primary_url)
+        self._primary_client = redis.Redis.from_url(primary_url, **primary_kwargs)
         self._secondary_client = None
         if secondary_url:
-            secondary_kwargs = {
-                "decode_responses": True,
-                "max_connections": pool_max,
-                "socket_timeout": 5,
-                "socket_connect_timeout": 5,
-                "retry_on_timeout": True
-            }
-            if redis_user_2:
-                secondary_kwargs["username"] = redis_user_2
-            elif redis_user:
-                secondary_kwargs["username"] = redis_user
-                
-            if redis_password_2:
-                secondary_kwargs["password"] = redis_password_2
-            elif redis_password:
-                secondary_kwargs["password"] = redis_password
-                
-            if secondary_url.startswith("rediss://"):
-                # Use secondary certs if provided, else fallback to primary
-                redis_ssl_cert_2 = os.getenv("REDIS_SSL_CERT_2") or redis_ssl_cert
-                redis_ssl_key_2 = os.getenv("REDIS_SSL_KEY_2") or redis_ssl_key
-                redis_ssl_ca_2 = os.getenv("REDIS_SSL_CA_2") or redis_ssl_ca
-                
-                if redis_ssl_cert_2 and redis_ssl_key_2:
-                    secondary_kwargs["ssl_certfile"] = redis_ssl_cert_2
-                    secondary_kwargs["ssl_keyfile"] = redis_ssl_key_2
-                if redis_ssl_ca_2:
-                    secondary_kwargs["ssl_ca_certs"] = redis_ssl_ca_2
-                    secondary_kwargs["ssl_cert_reqs"] = "required"
-                
-            self._secondary_client = redis.Redis.from_url(
-                secondary_url,
-                **secondary_kwargs
-            )
-            
+            secondary_kwargs = _redis_connection_kwargs(secondary_url, secondary=True)
+            self._secondary_client = redis.Redis.from_url(secondary_url, **secondary_kwargs)
+
         self._active_client = self._primary_client
         self._is_failed_over = False
         self._failover_lock = threading.Lock()
@@ -453,21 +499,30 @@ class FailoverRedisClient:
     def _failover(self, error: Exception) -> None:
         if self._secondary_client is None:
             raise error
-            
+
         with self._failover_lock:
             if self._is_failed_over:
-                raise error
-                
-            print(f"[FailoverRedisClient] Primary Redis client encountered error: {error}. Failing over to secondary client.")
-            self._active_client = self._secondary_client
-            self._is_failed_over = True
-            
+                # Another thread completed the failover; caller retries on secondary.
+                return
+
+            logger.warning(
+                "[FailoverRedisClient] Primary Redis (%s) failed (%s); probing secondary (%s).",
+                _redact_redis_url(self._primary_url),
+                type(error).__name__,
+                _redact_redis_url(self._secondary_url or ""),
+            )
             try:
                 self._secondary_client.ping()
-                print("[FailoverRedisClient] Secondary Redis client connected successfully.")
             except Exception as ping_err:
-                print(f"[FailoverRedisClient] Secondary Redis client ping failed: {ping_err}")
+                logger.error(
+                    "[FailoverRedisClient] Secondary Redis ping failed (%s); staying on primary.",
+                    type(ping_err).__name__,
+                )
                 raise ping_err
+
+            self._active_client = self._secondary_client
+            self._is_failed_over = True
+            logger.info("[FailoverRedisClient] Secondary Redis connected successfully.")
 
     def pipeline(self, *args: Any, **kwargs: Any) -> FailoverPipeline:
         return FailoverPipeline(self, *args, **kwargs)
@@ -478,21 +533,30 @@ class FailoverRedisClient:
         attr = getattr(self._active_client, name)
         if callable(attr):
             def wrapper(*args: Any, **kwargs: Any) -> Any:
+                origin_client = self._active_client
+                method = getattr(origin_client, name)
                 try:
-                    return attr(*args, **kwargs)
+                    return method(*args, **kwargs)
                 except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError) as e:
-                    if not self._is_failed_over and self._secondary_client:
+                    if (
+                        origin_client is not self._secondary_client
+                        and self._secondary_client is not None
+                    ):
+                        # Idempotent under lock: a concurrent thread may already have
+                        # switched to the secondary; in that case retry on the active client.
                         self._failover(e)
-                        new_attr = getattr(self._active_client, name)
-                        return new_attr(*args, **kwargs)
+                        return getattr(self._active_client, name)(*args, **kwargs)
                     raise
                 except redis.exceptions.ResponseError as e:
                     err_msg = str(e).lower()
                     is_quota_error = any(keyword in err_msg for keyword in ("quota", "limit", "max"))
-                    if is_quota_error and not self._is_failed_over and self._secondary_client:
+                    if (
+                        is_quota_error
+                        and origin_client is not self._secondary_client
+                        and self._secondary_client is not None
+                    ):
                         self._failover(e)
-                        new_attr = getattr(self._active_client, name)
-                        return new_attr(*args, **kwargs)
+                        return getattr(self._active_client, name)(*args, **kwargs)
                     raise
             return wrapper
         return attr
@@ -522,74 +586,50 @@ def get_redis_client() -> Optional[Union[redis.Redis, FailoverRedisClient]]:
                     use_secondary = False
 
                     if redis_api and upstash_email:
-                        print("[ConnectionManager] Checking primary Redis database quota via Upstash API...")
+                        logger.info("[ConnectionManager] Checking primary Redis database quota via Upstash API...")
                         if _is_upstash_quota_exhausted(redis_url, redis_api, upstash_email):
-                            print("[ConnectionManager] Primary Redis database quota exhausted or suspended. Routing directly to secondary.")
+                            logger.warning("[ConnectionManager] Primary Redis quota exhausted; routing directly to secondary.")
                             use_secondary = True
                         else:
-                            print("[ConnectionManager] Primary Redis database quota is OK.")
-                    else:
-                        if redis_api:
-                            print("[ConnectionManager] Warning: REDIS_API is defined but UPSTASH_EMAIL is missing. Skipping quota check.")
+                            logger.info("[ConnectionManager] Primary Redis quota is OK.")
+                    elif redis_api:
+                        logger.warning("[ConnectionManager] REDIS_API set without UPSTASH_EMAIL; skipping quota check.")
 
                     try:
                         client = FailoverRedisClient(redis_url, redis_url_2)
                         if use_secondary:
                             # Force failover immediately without checking primary
+                            client._secondary_client.ping()
                             client._active_client = client._secondary_client
                             client._is_failed_over = True
-                            client.ping()
                         else:
-                            # Try pinging primary
                             try:
                                 client.ping()
-                                print("[ConnectionManager] Primary Redis client connected successfully.")
+                                logger.info("[ConnectionManager] Primary Redis client connected successfully.")
                             except Exception as e:
-                                print(f"[ConnectionManager] Primary Redis client ping failed: {e}. Failing over to secondary.")
+                                logger.warning(
+                                    "[ConnectionManager] Primary Redis ping failed (%s); failing over.",
+                                    type(e).__name__,
+                                )
                                 client._failover(e)
                         _redis_client = client
                     except Exception as e:
-                        print(f"[ConnectionManager] Failed to initialize FailoverRedisClient: {e}")
+                        logger.error(
+                            "[ConnectionManager] Failed to initialize FailoverRedisClient (%s).",
+                            type(e).__name__,
+                        )
                         _redis_client = None
                 else:
                     try:
-                        pool_max = int(os.getenv("REDIS_POOL_MAX", "40"))
-                        redis_user = os.getenv("REDIS_USER")
-                        redis_password = os.getenv("REDIS_PASSWORD")
-                        
-                        # mTLS support
-                        redis_ssl_cert = os.getenv("REDIS_SSL_CERT")
-                        redis_ssl_key = os.getenv("REDIS_SSL_KEY")
-                        redis_ssl_ca = os.getenv("REDIS_SSL_CA")
-                        
-                        redis_kwargs = {
-                            "decode_responses": True,
-                            "max_connections": pool_max,
-                            "socket_timeout": 5,
-                            "socket_connect_timeout": 5,
-                            "retry_on_timeout": True
-                        }
-                        if redis_user:
-                            redis_kwargs["username"] = redis_user
-                        if redis_password:
-                            redis_kwargs["password"] = redis_password
-                            
-                        if redis_url.startswith("rediss://"):
-                            if redis_ssl_cert and redis_ssl_key:
-                                redis_kwargs["ssl_certfile"] = redis_ssl_cert
-                                redis_kwargs["ssl_keyfile"] = redis_ssl_key
-                            if redis_ssl_ca:
-                                redis_kwargs["ssl_ca_certs"] = redis_ssl_ca
-                                redis_kwargs["ssl_cert_reqs"] = "required"
-                            
-                        _redis_client = redis.Redis.from_url(
-                            redis_url,
-                            **redis_kwargs
-                        )
+                        redis_kwargs = _redis_connection_kwargs(redis_url)
+                        _redis_client = redis.Redis.from_url(redis_url, **redis_kwargs)
                         _redis_client.ping()
-                        print("[ConnectionManager] Redis client connected successfully.")
+                        logger.info("[ConnectionManager] Redis client connected successfully.")
                     except Exception as e:
-                        print(f"[ConnectionManager] Failed to connect to Redis: {e}")
+                        logger.error(
+                            "[ConnectionManager] Failed to connect to Redis (%s).",
+                            type(e).__name__,
+                        )
                         _redis_client = None
     return _redis_client
 
@@ -601,46 +641,114 @@ _async_redis_client = None
 # require `await`, making the function async and breaking sync callers.
 _async_redis_client_lock = threading.Lock()
 
+
+def _build_async_redis_client(url: str, *, secondary: bool = False) -> Any:
+    import redis.asyncio as aioredis
+    from redis.asyncio.retry import Retry
+    from redis.backoff import ExponentialBackoff
+    from redis.exceptions import (
+        ConnectionError as RedisConnectionError,
+        TimeoutError as RedisTimeoutError,
+    )
+
+    kwargs = _redis_connection_kwargs(url, secondary=secondary, async_client=True)
+    kwargs.update(
+        {
+            "retry_on_error": [RedisConnectionError, RedisTimeoutError],
+            "retry": Retry(ExponentialBackoff(cap=0.5, base=0.05), 1),
+        }
+    )
+    return aioredis.from_url(url, **kwargs)
+
+
+class AsyncFailoverRedisClient:
+    """Async Redis proxy with secondary failover and mTLS-aware construction."""
+
+    def __init__(self, primary_url: str, secondary_url: Optional[str] = None) -> None:
+        self._primary_url = primary_url
+        self._secondary_url = secondary_url
+        self._primary_client = _build_async_redis_client(primary_url)
+        self._secondary_client = (
+            _build_async_redis_client(secondary_url, secondary=True) if secondary_url else None
+        )
+        self._active_client = self._primary_client
+        self._is_failed_over = False
+        self._failover_lock = asyncio.Lock()
+
+    async def _failover(self, error: Exception) -> None:
+        if self._secondary_client is None:
+            raise error
+        async with self._failover_lock:
+            if self._is_failed_over:
+                return
+            logger.warning(
+                "[AsyncFailoverRedis] Primary (%s) failed (%s); probing secondary (%s).",
+                _redact_redis_url(self._primary_url),
+                type(error).__name__,
+                _redact_redis_url(self._secondary_url or ""),
+            )
+            try:
+                await self._secondary_client.ping()
+            except Exception as ping_err:
+                logger.error(
+                    "[AsyncFailoverRedis] Secondary ping failed (%s); staying on primary.",
+                    type(ping_err).__name__,
+                )
+                raise ping_err
+            self._active_client = self._secondary_client
+            self._is_failed_over = True
+            logger.info("[AsyncFailoverRedis] Secondary Redis connected successfully.")
+
+    def pipeline(self, *args: Any, **kwargs: Any) -> Any:
+        return self._active_client.pipeline(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            from redis.exceptions import (
+                ConnectionError as RedisConnectionError,
+                ResponseError as RedisResponseError,
+                TimeoutError as RedisTimeoutError,
+            )
+
+            origin_client = self._active_client
+            attr = getattr(origin_client, name)
+            try:
+                return await attr(*args, **kwargs)
+            except (RedisConnectionError, RedisTimeoutError, RedisResponseError) as exc:
+                is_retryable = isinstance(exc, (RedisConnectionError, RedisTimeoutError))
+                if isinstance(exc, RedisResponseError):
+                    err_msg = str(exc).lower()
+                    is_retryable = any(k in err_msg for k in ("quota", "limit", "max"))
+                if (
+                    is_retryable
+                    and origin_client is not self._secondary_client
+                    and self._secondary_client is not None
+                ):
+                    await self._failover(exc)
+                    return await getattr(self._active_client, name)(*args, **kwargs)
+                raise
+        return wrapper
+
+    async def aclose(self) -> None:
+        for client in (self._primary_client, self._secondary_client):
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+
+
 def get_async_redis_client():
     global _async_redis_client
     if _async_redis_client is None:
         with _async_redis_client_lock:
             if _async_redis_client is None:
-                import os
-                import redis.asyncio as aioredis
-                from redis.asyncio.retry import Retry
-                from redis.backoff import ExponentialBackoff
-                from redis.exceptions import (
-                    ConnectionError as RedisConnectionError,
-                    TimeoutError as RedisTimeoutError,
-                )
                 redis_url = os.getenv("REDIS_URL")
-                if redis_url:
-                    redis_user = os.getenv("REDIS_USER")
-                    redis_password = os.getenv("REDIS_PASSWORD")
-                    kwargs = {
-                        "decode_responses": True,
-                        "socket_timeout": NETWORK_TIMEOUT_DEFAULT,
-                        "socket_connect_timeout": NETWORK_TIMEOUT_DEFAULT,
-                        "socket_keepalive": True,
-                        "health_check_interval": 30,
-                        "retry_on_timeout": True,
-                        "retry_on_error": [RedisConnectionError, RedisTimeoutError],
-                        "retry": Retry(ExponentialBackoff(cap=0.5, base=0.05), 1),
-                    }
-                    if redis_user:
-                        kwargs["username"] = redis_user
-                    if redis_password:
-                        kwargs["password"] = redis_password
-                    if redis_url.startswith("rediss://"):
-                        redis_ssl_cert = os.getenv("REDIS_SSL_CERT")
-                        redis_ssl_key = os.getenv("REDIS_SSL_KEY")
-                        redis_ssl_ca = os.getenv("REDIS_SSL_CA")
-                        if redis_ssl_cert and redis_ssl_key:
-                            kwargs["ssl_certfile"] = redis_ssl_cert
-                            kwargs["ssl_keyfile"] = redis_ssl_key
-                        if redis_ssl_ca:
-                            kwargs["ssl_ca_certs"] = redis_ssl_ca
-                            kwargs["ssl_cert_reqs"] = "required"
-                    _async_redis_client = aioredis.from_url(redis_url, **kwargs)
+                redis_url_2 = os.getenv("REDIS_URL_2")
+                if not redis_url:
+                    return None
+                if redis_url_2:
+                    _async_redis_client = AsyncFailoverRedisClient(redis_url, redis_url_2)
+                else:
+                    _async_redis_client = _build_async_redis_client(redis_url)
     return _async_redis_client

@@ -1,10 +1,13 @@
 import asyncio
+import hmac
+import json
 import logging
 import os
 import sys
 import time
+from decimal import Decimal, InvalidOperation
 from typing import Any
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 import uvicorn
 
 try:
@@ -13,14 +16,29 @@ try:
 except ImportError:
     pass
 
-from backtest_engine.live.trading212.config import Trading212Config
+from backtest_engine.live.trading212.config import (
+    Trading212Config,
+    Trading212FailsafeError,
+    resolve_t212_env,
+)
 from backtest_engine.live.trading212.client import Trading212Client
 from backtest_engine.live.trading212.resolver import Trading212TickerResolver
 from backtest_engine.live.trading212.bootstrapper import Trading212Bootstrapper
 from backtest_engine.live.trading212.ingestor import Trading212PriceIngestor
 
-from backtest_engine.live.connection import get_db_connection, get_redis_client, run_postgres_keep_alive_task
-from backtest_engine.live.utils import build_safe_error_response, handle_http_or_internal_exception
+from backtest_engine.live.connection import (
+    close_async_pool,
+    get_async_pool,
+    get_db_connection,
+    get_redis_client,
+    init_async_pool,
+    run_postgres_keep_alive_task,
+)
+from backtest_engine.live.utils import (
+    T212_STATIC_MAPPING,
+    build_safe_error_response,
+    handle_http_or_internal_exception,
+)
 
 from contextlib import asynccontextmanager
 
@@ -35,15 +53,17 @@ async def lifespan(app: FastAPI):
 
     # Initialize Trading 212 Client and Ingestor dynamically if not initialized (Uvicorn worker re-import)
     if t212_ingestor is None:
-        t212_env = os.getenv("T212_INGESTOR_ENV", "demo").lower()
+        t212_env = resolve_t212_env(enforce_ingestor_match=True)
         t212_config = Trading212Config(env=t212_env)
         try:
             t212_config.validate()
             t212_client = Trading212Client(t212_config)
             t212_ingestor = Trading212PriceIngestor(t212_client)
-            print(f"[Runner] Trading 212 client and ingestor initialized dynamically in lifespan (env={t212_env}).")
+            logger.info("[Runner] Trading 212 client and ingestor initialized in lifespan (env=%s).", t212_env)
+        except Trading212FailsafeError:
+            raise
         except Exception as e:
-            print(f"[Runner] Trading 212 not configured (env={t212_env}): {e}. Skipping.")
+            logger.warning("[Runner] Trading 212 not configured (env=%s): %s. Skipping.", t212_env, e)
             t212_ingestor = None
 
     polling_interval = int(os.getenv("T212_POLLING_INTERVAL", "60"))
@@ -54,7 +74,12 @@ async def lifespan(app: FastAPI):
                 t212_ingestor.start_loop_async(interval_seconds=polling_interval)
             )
         )
-        print("[Runner] Started background async Trading 212 polling task.")
+        logger.info("[Runner] Started background async Trading 212 polling task.")
+
+    # Initialize asyncpg pool for /prices fallback in web mode
+    db_url = os.getenv("DATABASE_URL")
+    if db_url:
+        await init_async_pool(db_url)
 
     # Start database keep-alive heartbeat task
     background_tasks.append(
@@ -62,7 +87,7 @@ async def lifespan(app: FastAPI):
             run_postgres_keep_alive_task()
         )
     )
-    print("[Runner] Started background async PostgreSQL keep-alive task.")
+    logger.info("[Runner] Started background async PostgreSQL keep-alive task.")
 
     yield
 
@@ -78,7 +103,8 @@ async def lifespan(app: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
-    print("[Runner] Stopped background async polling tasks.")
+    await close_async_pool()
+    logger.info("[Runner] Stopped background async polling tasks.")
 
 app = FastAPI(title="Trading 212 Price Ingestor API", lifespan=lifespan)
 t212_ingestor = None
@@ -144,40 +170,83 @@ async def keep_alive() -> dict[str, Any]:
         )
     return {"status": "alive", "timestamp": time.time()}
 
+_PRICE_KEY_TICKERS = tuple(sorted({str(asset).strip().lower() for asset in T212_STATIC_MAPPING}))
+
+
+def _require_ingestor_auth(request: Request) -> None:
+    expected = os.getenv("INGESTOR_API_KEY", "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="Price endpoint authentication is not configured",
+        )
+    header = request.headers.get("authorization", "")
+    scheme, _, provided = header.partition(" ")
+    if scheme.lower() != "bearer" or not provided:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    if not hmac.compare_digest(provided.strip(), expected):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+
+def _parse_redis_price(raw_value: Any) -> float | None:
+    if raw_value is None:
+        return None
+    try:
+        if isinstance(raw_value, bytes):
+            raw_value = raw_value.decode("utf-8")
+        payload = json.loads(raw_value)
+        raw_price = payload.get("price") if isinstance(payload, dict) else payload
+        price = Decimal(str(raw_price))
+        if not price.is_finite() or price <= 0:
+            return None
+        return float(price)
+    except (InvalidOperation, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
 @app.get("/prices")
-def get_prices():
-    # 1. Try fetching from Redis (Upstash)
+async def get_prices(request: Request) -> dict[str, float]:
+    _require_ingestor_auth(request)
+
+    # 1. Single MGET round-trip on the known canonical price keys.
     redis_client = get_redis_client()
     if redis_client:
         try:
-            keys = redis_client.keys("price:*")
-            if keys:
-                prices = {}
-                for key in keys:
-                    ticker = key.split("price:")[1]
-                    price_val = redis_client.get(key)
-                    if price_val is not None:
-                        prices[ticker] = float(price_val)
+            keys = [f"price:{ticker}" for ticker in _PRICE_KEY_TICKERS]
+            values = await asyncio.to_thread(redis_client.mget, keys)
+            prices: dict[str, float] = {}
+            for ticker, raw_value in zip(_PRICE_KEY_TICKERS, values):
+                parsed = _parse_redis_price(raw_value)
+                if parsed is not None:
+                    prices[ticker] = parsed
+            if prices:
                 return prices
-        except Exception as e:
-            print(f"[Runner] Failed to fetch prices from Redis: {e}")
+        except Exception as exc:
+            logger.warning("[Runner] Failed to fetch prices from Redis: %s", type(exc).__name__)
 
-    # 2. Fallback to PostgreSQL via Connection Pool
+    # 2. Fallback to PostgreSQL via asyncpg pool.
     db_url = os.getenv("DATABASE_URL")
     if db_url:
         try:
+            try:
+                pool = await get_async_pool()
+            except RuntimeError:
+                pool = await init_async_pool(db_url)
+            async with pool.acquire() as conn:
+                rows = await conn.fetch("SELECT ticker, price FROM live_prices")
             prices = {}
-            with get_db_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT ticker, price FROM live_prices")
-                    rows = cur.fetchall()
-                    for ticker, price in rows:
-                        prices[ticker] = float(price)
+            for ticker, price in rows:
+                try:
+                    dec_price = Decimal(str(price))
+                    if dec_price.is_finite():
+                        prices[str(ticker).lower()] = float(dec_price)
+                except (InvalidOperation, TypeError, ValueError):
+                    continue
             return prices
-        except Exception as e:
-            print(f"[Runner] Failed to fetch prices from PostgreSQL: {e}")
+        except Exception as exc:
+            logger.warning("[Runner] Failed to fetch prices from PostgreSQL: %s", type(exc).__name__)
 
-    # 3. Fallback to local JSON cache
+    # 3. Fallback to local JSON cache.
     prices = {}
     if t212_ingestor is not None:
         prices.update(t212_ingestor.read_cache())
@@ -187,19 +256,21 @@ def main():
     global t212_ingestor
 
     # 1. Initialize Trading 212 Client and Ingestor
-    t212_env = os.getenv("T212_INGESTOR_ENV", "demo").lower()
+    t212_env = resolve_t212_env(enforce_ingestor_match=True)
     t212_config = Trading212Config(env=t212_env)
     try:
         t212_config.validate()
         t212_client = Trading212Client(t212_config)
         t212_ingestor = Trading212PriceIngestor(t212_client)
-        print(f"[Runner] Trading 212 client and ingestor initialized successfully (env={t212_env}).")
+        logger.info("[Runner] Trading 212 client and ingestor initialized successfully (env=%s).", t212_env)
+    except Trading212FailsafeError:
+        raise
     except Exception as e:
-        print(f"[Runner] Trading 212 not configured (env={t212_env}): {e}. Skipping.")
+        logger.error("[Runner] Trading 212 not configured (env=%s): %s. Skipping.", t212_env, e)
         t212_ingestor = None
 
     if t212_ingestor is None:
-        print("[Runner] ERROR: Trading 212 is not configured. Exiting.", file=sys.stderr)
+        logger.error("[Runner] Trading 212 is not configured. Exiting.")
         sys.exit(1)
 
     # 3. Bootstrapping (optional for T212, executed asynchronously in background)
@@ -207,13 +278,13 @@ def main():
     if bootstrap_env in ("true", "1", "yes") and t212_ingestor is not None:
         import threading
         def _run_bootstrap():
-            print("[Runner] Running bootstrap procedure in background thread...")
+            logger.info("[Runner] Running bootstrap procedure in background thread...")
             try:
                 resolver = Trading212TickerResolver(t212_client)
                 bootstrapper = Trading212Bootstrapper(t212_client, resolver)
                 bootstrapper.bootstrap()
             except Exception as e:
-                print(f"[Runner] Bootstrap failed: {e}", file=sys.stderr)
+                logger.exception("[Runner] Bootstrap failed: %s", e)
         threading.Thread(target=_run_bootstrap, daemon=True, name="t212-bootstrapper").start()
 
     # 4. Mode routing
@@ -235,14 +306,14 @@ def main():
             forwarded_allow_ips=forwarded_allow_ips,
         )
     else:
-        print(f"[Runner] Starting ingestor in WORKER mode (async)...")
+        logger.info("[Runner] Starting ingestor in WORKER mode (async)...")
         import asyncio
         async def run_loops():
             await t212_ingestor.start_loop_async(interval_seconds=polling_interval)
         try:
             asyncio.run(run_loops())
         except KeyboardInterrupt:
-            print("[Runner] Ingestor stopped by keyboard interrupt.")
+            logger.info("[Runner] Ingestor stopped by keyboard interrupt.")
 
 if __name__ == "__main__":
     main()

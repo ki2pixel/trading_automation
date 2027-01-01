@@ -424,13 +424,26 @@ def test_ptc_reducing_order_exempts_collar_but_enforces_nav_ref_and_exposure():
         )
     assert "Fresh independent reference price is required" in str(ref_exc.value)
 
+    # AUD-10: any strictly reducing order whose expected exposure does not
+    # increase is exempt from the notional exposure cap, even if the position
+    # already exceeds 30% of NAV.
+    ptc.check_limits(
+        ticker="teniteur",
+        quantity=Decimal("-10"),
+        price=Decimal("100"),
+        current_nav=Decimal("20000"),
+        current_position_qty=Decimal("100"),
+        reference_price=Decimal("100"),
+    )
+
+    # A non-reducing order that raises exposure above the cap remains rejected.
     with pytest.raises(PreTradeControlError) as exp_exc:
         ptc.check_limits(
             ticker="teniteur",
-            quantity=Decimal("-10"),
+            quantity=Decimal("1"),
             price=Decimal("100"),
-            current_nav=Decimal("20000"),
-            current_position_qty=Decimal("100"),
+            current_nav=Decimal("5000"),
+            current_position_qty=Decimal("20"),
             reference_price=Decimal("100"),
         )
     assert "Notional Exposure Limit Violated" in str(exp_exc.value)

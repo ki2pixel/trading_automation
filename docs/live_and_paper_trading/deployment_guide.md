@@ -33,11 +33,14 @@ Configurez les variables suivantes dans l'onglet **Environment** de vos services
 - `UPSTASH_EMAIL` / `UPSTASH_2_EMAIL` (Optionnel): Adresses email rattachées aux bases de données Upstash.
 
 ### Ingesteur de Prix (`run_ingestor.py`)
+- `INGESTOR_API_KEY`: jeton Bearer obligatoire pour `GET /prices` (HTTP 503 si absent de la configuration, HTTP 401 si le header `Authorization: Bearer <clé>` est absent ou incorrect). Le Paper Trader et tout appelant doivent fournir ce jeton.
 - `T212_INGESTOR_MODE`: `web` (pour exposer l'endpoint `/prices` sur FastAPI) ou `worker` (mode tâche de fond).
 - `T212_POLLING_INTERVAL`: `60` (intervalle d'ingestion en secondes).
 - `T212_BOOTSTRAP`: `true` ou `false` (activer le bootstrap des micro-positions sur Trading 212 au lancement).
 - `T212_BOOTSTRAP_QTY`: `0.0001` (ajuster si des erreurs 400 surviennent à cause d'une valeur d'ordre inférieure à la devise minimale).
-- `T212_INGESTOR_ENV`: `demo` ou `live` (permet de découpler l'ingesteur de prix; par exemple `demo` pour l'ingesteur et `live` pour le reste du moteur).
+- `T212_BOOTSTRAP_MAX_QTY`: plafond de quantité par ordre de bootstrap (défaut `1`).
+- `T212_BOOTSTRAP_MAX_NOTIONAL_EUR`: plafond notionnel en EUR par ordre de bootstrap (défaut `5`). Il est appliqué dès qu'un prix de référence est disponible (cache de prix local ou `live_prices`); sinon le plafond quantité s'applique et un avertissement est journalisé.
+- `T212_INGESTOR_ENV` (legacy, optionnel): doit être strictement identique à `T212_ENV`; toute divergence bloque le démarrage (`Trading212FailsafeError`).
 
 ### Moteur de Paper Trading (`run_paper_trader.py`)
 - `PAPER_TRADER_POLLING_INTERVAL`: `60` (fréquence de boucle du moteur en secondes).
@@ -49,15 +52,16 @@ Configurez les variables suivantes dans l'onglet **Environment** de vos services
 ### Identifiants API Trading 212
 - `T212_API_KEY_ID`: Votre identifiant de clé d'API Trading 212.
 - `T212_API_SECRET`: Votre clé secrète Trading 212.
-- `T212_ENV`: `demo` ou `live` (définit l'environnement global d'exécution du moteur).
+- `T212_ENV`: `demo` ou `live` (environnement Trading 212 canonique unique, partagé par l'ingesteur et le moteur).
+- `T212_INGESTOR_ENV` (legacy, optionnel): alias historique accepté uniquement s'il correspond exactement à `T212_ENV`; ne plus l'utiliser pour découpler les environnements.
 - `EXPECTED_T212_DEMO_KEY_HASH` / `EXPECTED_T212_LIVE_KEY_HASH`: Empreintes SHA256 attendues des secrets pour le failsafe anti-mélange d'environnements.
 
 ---
 
 ## 3. Bonnes Pratiques API Trading 212
 
-- **Failsafe d'environnement**: les hashes SHA256 des clés Trading 212 sont validés au démarrage; un secret de démo en `live` (ou inversement) provoque un arrêt immédiat (`ValueError`).
-- **Rate limiting**: la limite officielle est de 50 requêtes/minute. Le client applique un pacing et un backoff exponentiel sur les codes 429 et 5xx.
+- **Failsafe d'environnement**: les hashes SHA256 des clés Trading 212 sont validés au démarrage; un secret de démo en `live` (ou inversement) ou une divergence `T212_ENV` / `T212_INGESTOR_ENV` provoque un arrêt immédiat (`Trading212FailsafeError`, sous-classe de `ValueError`, jamais avalée par les handlers génériques).
+- **Rate limiting**: la limite officielle est de 50 requêtes/minute. Le client applique un throttling par endpoint (réservation sous verrou, attente hors verrou) et un backoff exponentiel sur les codes 429 et 5xx.
 - **Timeouts**: tous les appels HTTP utilisent `NETWORK_TIMEOUT_DEFAULT = 10` secondes.
 - **Périmètre**: seul le courtier Trading 212 est déployé pour l'ingestion et le Paper Trading.
 

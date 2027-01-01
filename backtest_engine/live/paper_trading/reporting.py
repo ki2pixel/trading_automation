@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ACTION_BUY = "BUY"
 ACTION_SELL = "SELL"
@@ -189,14 +189,27 @@ def pair_trades_fifo(
     Returns:
         Les trades clôturés, les ventes orphelines et les lots restés ouverts.
     """
-    ordered = sorted(transactions, key=lambda tx: (tx.timestamp, tx.asset, tx.strategy_name))
+    def _sort_key(tx: Transaction) -> Tuple[Any, ...]:
+        action = getattr(tx, "action", "")
+        action_upper = str(action).upper() if isinstance(action, str) else ""
+        return (
+            tx.timestamp,
+            0 if action_upper == ACTION_BUY else 1,
+            tx.asset.lower(),
+            tx.strategy_name,
+        )
+
+    ordered = sorted(transactions, key=_sort_key)
     queues: Dict[Tuple[str, str], List[OpenLot]] = {}
     trades: List[ClosedTrade] = []
     orphans: List[OrphanSell] = []
 
     for tx in ordered:
+        action = tx.action.upper() if isinstance(tx.action, str) else ""
+        if action not in (ACTION_BUY, ACTION_SELL):
+            raise ValueError(f"Unsupported transaction action: {tx.action!r}")
         key = (tx.asset.lower(), tx.strategy_name)
-        if tx.action.upper() == ACTION_BUY:
+        if action == ACTION_BUY:
             queues.setdefault(key, []).append(
                 OpenLot(tx.timestamp, tx.asset, tx.strategy_name, tx.qty, tx.price)
             )
@@ -224,6 +237,8 @@ def pair_trades_fifo(
         if consumed_qty <= 0:
             orphans.append(OrphanSell(tx.timestamp, tx.asset, tx.strategy_name, tx.qty, tx.price))
             continue
+        if remaining > 0:
+            orphans.append(OrphanSell(tx.timestamp, tx.asset, tx.strategy_name, remaining, tx.price))
 
         unit_exit_price = tx.total_value / tx.qty
         proceeds = unit_exit_price * consumed_qty
@@ -437,7 +452,7 @@ def group_by_setup(trades: Iterable[ClosedTrade]) -> Dict[Tuple[str, str], List[
     """Regroupe les trades par couple ``(asset, strategy_name)``."""
     grouped: Dict[Tuple[str, str], List[ClosedTrade]] = {}
     for trade in trades:
-        grouped.setdefault((trade.asset, trade.strategy_name), []).append(trade)
+        grouped.setdefault((trade.asset.lower(), trade.strategy_name), []).append(trade)
     return grouped
 
 

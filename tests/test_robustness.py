@@ -217,10 +217,10 @@ def test_trading212_client_order_capping(mock_request):
          patch("backtest_engine.live.connection.get_db_connection", return_value=mock_conn):
 
         # Case 1: Sell 5.7 units when holding 0.1 -> capped to broker holdings, no hardcoded 1.00 residual
-        res = client.place_market_order("AMSe_EQ", -5.7)
+        res = client.place_market_order("AMSe_EQ", -5.7, reference_price=Decimal("10"))
 
         assert res["status"] == "FILLED"
-        assert res["filled_quantity"] == pytest.approx(0.1)
+        assert res["filled_quantity"] == Decimal("0.1")
         assert client._request.call_count == 1
         assert client._request.call_args.kwargs["json_data"]["quantity"] == pytest.approx(-0.1)
 
@@ -229,9 +229,9 @@ def test_trading212_client_order_capping(mock_request):
 
         # Case 2: No broker position -> explicit SKIPPED, never a fake FILLED
         client.get_positions.return_value = []
-        res = client.place_market_order("AMSe_EQ", -5.7)
+        res = client.place_market_order("AMSe_EQ", -5.7, reference_price=Decimal("10"))
         assert res["status"] == "SKIPPED"
-        assert res["filled_quantity"] == 0.0
+        assert res["filled_quantity"] == Decimal("0")
         client._request.assert_not_called()
 
 
@@ -290,7 +290,7 @@ def test_trading212_client_precision_mismatch(mock_request):
          patch("backtest_engine.live.connection.get_db_connection", return_value=mock_conn):
 
         # Place order with 6 decimal places (13.256739)
-        res = client.place_market_order("VNAd_EQ", 13.256739)
+        res = client.place_market_order("VNAd_EQ", 13.256739, reference_price=Decimal("10"))
 
         assert res["status"] == "PENDING"
         assert res["broker_status"] == "NEW"

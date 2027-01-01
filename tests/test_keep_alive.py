@@ -229,9 +229,16 @@ def test_ingestor_global_exception_handler_masks_in_prod_and_shows_in_debug():
         mock_ing.read_cache.side_effect = RuntimeError("postgres://secret:pass@host/db")
 
         with patch("run_ingestor.get_redis_client", return_value=None), \
-             patch.dict(os.environ, {"DATABASE_URL": "", "DEBUG": "false"}):
+             patch.dict(os.environ, {
+                 "DATABASE_URL": "",
+                 "DEBUG": "false",
+                 "INGESTOR_API_KEY": "test-ingestor-key",
+             }):
             # When: Calling /prices in production mode (DEBUG=false)
-            resp_prod = client.get("/prices")
+            resp_prod = client.get(
+                "/prices",
+                headers={"Authorization": "Bearer test-ingestor-key"},
+            )
 
         # Then: 500 JSON hides internal error/credentials and includes correlation UUID
         assert resp_prod.status_code == 500
@@ -244,9 +251,16 @@ def test_ingestor_global_exception_handler_masks_in_prod_and_shows_in_debug():
 
         mock_ing.read_cache.side_effect = ValueError("Diagnostic failure")
         with patch("run_ingestor.get_redis_client", return_value=None), \
-             patch.dict(os.environ, {"DATABASE_URL": "", "DEBUG": "true"}):
+             patch.dict(os.environ, {
+                 "DATABASE_URL": "",
+                 "DEBUG": "true",
+                 "INGESTOR_API_KEY": "test-ingestor-key",
+             }):
             # When: Calling /prices in debug mode (DEBUG=true)
-            resp_debug = client.get("/prices")
+            resp_debug = client.get(
+                "/prices",
+                headers={"Authorization": "Bearer test-ingestor-key"},
+            )
 
         # Then: 500 JSON exposes error, traceback, and correlation_id
         assert resp_debug.status_code == 500

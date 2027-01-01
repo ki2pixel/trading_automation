@@ -164,7 +164,8 @@ class TestPaperTradingEngine:
         }
         engine.is_market_open = MagicMock(return_value=True)
 
-        with patch('backtest_engine.live.connection.get_redis_client', return_value=None):
+        with patch.dict('os.environ', {"T212_PAPER_ROUTING_ENABLED": "true"}), \
+             patch('backtest_engine.live.connection.get_redis_client', return_value=None):
             # WHEN: _update_portfolio_nav is executed
             engine._update_portfolio_nav(mock_conn)
 

@@ -16,6 +16,7 @@ from backtest_engine.live.utils import (
     merge_market_hours_with_exchanges,
     save_exchanges_cache,
 )
+from backtest_engine.live.trading212.config import Trading212FailsafeError
 
 logger = logging.getLogger("papertrader")
 
@@ -97,19 +98,30 @@ class PaperTradingEngine:
 
     def _init_t212_client(self) -> None:
         """Initialize Trading 212 client atomically; never overwrite an active client."""
-        from backtest_engine.live.trading212.config import Trading212Config
+        from backtest_engine.live.trading212.config import Trading212Config, Trading212FailsafeError
         from backtest_engine.live.trading212.client import Trading212Client
         try:
             config = Trading212Config()
             config.validate()
             candidate_client = Trading212Client(config)
             candidate_client.get_pending_orders()
+            if os.getenv("T212_PAPER_ROUTING_ENABLED", "false").lower() == "true":
+                try:
+                    from backtest_engine.live.trading212.resolver import Trading212TickerResolver
+                    Trading212TickerResolver(candidate_client)._load_instruments()
+                except Exception as metadata_exc:
+                    logger.warning(
+                        "[PaperTrader] Instruments metadata warmup failed (orders fail closed until cache refresh): %s",
+                        metadata_exc,
+                    )
             self.t212_client = candidate_client
             self.executor.t212_client = candidate_client
             self.t212_init_error = None
             self._t212_warmed_up = True
             self._t212_retry_gate.reset()
             logger.info("[PaperTrader] Trading 212 API client successfully initialized and pending orders recovered.")
+        except Trading212FailsafeError:
+            raise
         except ValueError as e:
             self.t212_init_error = str(e)
             self._t212_retry_gate.record()
@@ -221,6 +233,8 @@ class PaperTradingEngine:
                 "[PaperTrader] Synced %d Trading 212 exchange schedules into local cache.",
                 len(exchanges),
             )
+        except Trading212FailsafeError:
+            raise
         except (requests.exceptions.RequestException, ValueError, KeyError, TypeError, OSError) as exc:
             self._exchanges_retry_gate.record()
             logger.warning(
@@ -274,6 +288,8 @@ class PaperTradingEngine:
                     self.executor.evaluate_and_execute_strategies(conn)
                     # 3. Clean up old evaluations (Anti-Bloat, throttled to hourly)
                     self._commit_with_periodic_eval_purge(conn)
+            except Trading212FailsafeError:
+                raise
             except Exception as e:
                 logger.exception("[PaperTrader] Error in run_cycle database operations")
         finally:
@@ -312,11 +328,16 @@ class PaperTradingEngine:
                      fast_interval, eval_interval)
         self._running = True
 
+        from backtest_engine.live.trading212.config import Trading212FailsafeError
+
         async def _fast_loop():
             while self._running:
                 cycle_start = time.monotonic()
                 try:
                     await asyncio.to_thread(self._run_fast_cycle)
+                except Trading212FailsafeError:
+                    logger.critical("[PaperTrader] Trading 212 failsafe triggered; aborting fast loop.")
+                    raise
                 except Exception:
                     logger.exception("[PaperTrader] Fast cycle error")
                 elapsed = time.monotonic() - cycle_start
@@ -329,6 +350,9 @@ class PaperTradingEngine:
                 cycle_start = time.monotonic()
                 try:
                     await asyncio.to_thread(self._run_evaluation_cycle)
+                except Trading212FailsafeError:
+                    logger.critical("[PaperTrader] Trading 212 failsafe triggered; aborting evaluation loop.")
+                    raise
                 except Exception:
                     logger.exception("[PaperTrader] Evaluation cycle error")
                 elapsed = time.monotonic() - cycle_start

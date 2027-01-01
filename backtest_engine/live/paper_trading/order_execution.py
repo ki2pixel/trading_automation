@@ -155,6 +155,7 @@ class OrderExecutionService:
         price: Decimal,
         reference_price: Decimal,
         exit_reason: Optional[str] = None,
+        allow_when_suspended: bool = False,
     ) -> OrderOutcome:
         side = side.upper()
         if side not in ("BUY", "SELL"):
@@ -237,11 +238,30 @@ class OrderExecutionService:
                 error=f"DB reservation failed: {db_exc}",
             )
 
+        if not allow_when_suspended:
+            try:
+                from backtest_engine.live.kill_switch import get_kill_switch_status
+                kill_switch_status = get_kill_switch_status()
+                suspended = kill_switch_status.suspended
+                suspension_detail = f"{kill_switch_status.source}: {kill_switch_status.reason}"
+            except Exception as exc:
+                logger.exception("[OrderExecution] Kill Switch pre-order check failed closed")
+                suspended = True
+                suspension_detail = f"kill switch unavailable: {type(exc).__name__}"
+            if suspended:
+                return self._mark_intent_error(
+                    conn,
+                    intent_id,
+                    quantity,
+                    "FAILED",
+                    f"Order blocked by Kill Switch ({suspension_detail})",
+                )
+
         signed_qty = quantity if side == "BUY" else -quantity
         try:
             result = self.client.place_market_order(
                 ticker=broker_ticker,
-                quantity=float(signed_qty),
+                quantity=signed_qty,
                 client_order_id=intent_id,
                 reference_price=reference_price,
                 current_nav=nav,
@@ -703,6 +723,7 @@ def execute_panic_liquidation(
                 price=price,
                 reference_price=price,
                 exit_reason="PANIC_CLOSE",
+                allow_when_suspended=True,
             )
             if outcome.status == "FILLED" and outcome.position_qty <= Decimal("0"):
                 closed_count += 1

@@ -1,17 +1,78 @@
 import os
+from typing import Optional
+
+
+class Trading212FailsafeError(ValueError):
+    """Raised when Trading 212 failsafe validation must stop the process immediately.
+
+    Subclasses ValueError for backwards compatibility but is always re-raised
+    explicitly before generic ValueError handlers in startup paths.
+    """
+
+
+def resolve_t212_env(
+    explicit_env: Optional[str] = None,
+    *,
+    enforce_ingestor_match: bool = False,
+) -> str:
+    """Resolve and validate the Trading 212 environment.
+
+    ``T212_ENV`` is the canonical variable. At process startup, the legacy
+    ``T212_INGESTOR_ENV`` is accepted only when it matches ``T212_ENV``; any
+    divergence aborts startup instead of silently routing to the wrong broker.
+    """
+    raw_env = explicit_env if explicit_env is not None else os.getenv("T212_ENV", "demo")
+    env = str(raw_env).strip().lower()
+    if env not in {"demo", "live"}:
+        raise Trading212FailsafeError(
+            f"[Failsafe] CRITICAL: invalid Trading 212 environment {raw_env!r}; expected 'demo' or 'live'."
+        )
+
+    if explicit_env is None and enforce_ingestor_match:
+        raw_ingestor_env = os.getenv("T212_INGESTOR_ENV")
+        if raw_ingestor_env is not None and raw_ingestor_env.strip() != "":
+            ingestor_env = raw_ingestor_env.strip().lower()
+            if ingestor_env not in {"demo", "live"}:
+                raise Trading212FailsafeError(
+                    f"[Failsafe] CRITICAL: invalid T212_INGESTOR_ENV {raw_ingestor_env!r}; expected 'demo' or 'live'."
+                )
+            if ingestor_env != env:
+                raise Trading212FailsafeError(
+                    "[Failsafe] CRITICAL: T212_INGESTOR_ENV and T212_ENV diverge "
+                    f"({ingestor_env!r} != {env!r}); refusing divergent broker environments."
+                )
+    return env
+
+
+def ensure_t212_startup_safe(require_credentials: bool = False) -> str:
+    """Validate T212 environment and failsafe hashes when credentials are configured."""
+    env = resolve_t212_env(enforce_ingestor_match=True)
+    credential_vars = (
+        "T212_API_KEY_ID",
+        "T212_API_SECRET",
+        "T212_API_KEY",
+        "T212_LIVE_API_KEY_ID",
+        "T212_LIVE_API_SECRET",
+        "T212_DEMO_API_KEY_ID",
+        "T212_DEMO_API_SECRET",
+    )
+    has_credentials = any(os.getenv(name) for name in credential_vars)
+    if has_credentials or require_credentials:
+        Trading212Config(env=env).validate()
+    return env
+
 
 class Trading212Config:
     """Configuration loader for the Trading 212 API integration."""
 
     def __init__(self, dotenv_path: str = None, env: str = None):
-        # Try to load using python-dotenv if available
-        try:
-            from dotenv import load_dotenv
-            load_dotenv()
-        except ImportError:
-            pass
-
         if dotenv_path is None:
+            # Try to load using python-dotenv if available
+            try:
+                from dotenv import load_dotenv
+                load_dotenv()
+            except ImportError:
+                pass
             if os.path.exists(".env"):
                 self.dotenv_path = ".env"
             else:
@@ -22,10 +83,7 @@ class Trading212Config:
 
         self._load_dotenv()
 
-        if env is not None:
-            self.env = env.lower()
-        else:
-            self.env = os.getenv("T212_ENV", "demo").lower()
+        self.env = resolve_t212_env(env, enforce_ingestor_match=env is None)
 
         if self.env == "live":
             self.api_key_id = os.getenv("T212_LIVE_API_KEY_ID") or os.getenv("T212_API_KEY_ID")
@@ -71,15 +129,15 @@ class Trading212Config:
 
         if self.env == "live":
             if not expected_live_hash:
-                raise ValueError("[Failsafe] CRITICAL: EXPECTED_T212_LIVE_KEY_HASH is not set in a Live environment! This is strictly forbidden.")
+                raise Trading212FailsafeError("[Failsafe] CRITICAL: EXPECTED_T212_LIVE_KEY_HASH is not set in a Live environment! This is strictly forbidden.")
             if expected_demo_hash and key_hash == expected_demo_hash:
-                raise ValueError("[Failsafe] CRITICAL: Trading 212 Demo API key/secret detected in Live environment! Shutting down immediately.")
+                raise Trading212FailsafeError("[Failsafe] CRITICAL: Trading 212 Demo API key/secret detected in Live environment! Shutting down immediately.")
             if key_hash != expected_live_hash:
-                raise ValueError("[Failsafe] CRITICAL: Trading 212 API key/secret does not match EXPECTED_T212_LIVE_KEY_HASH in Live environment! Shutting down immediately.")
+                raise Trading212FailsafeError("[Failsafe] CRITICAL: Trading 212 API key/secret does not match EXPECTED_T212_LIVE_KEY_HASH in Live environment! Shutting down immediately.")
         else:
             if not expected_demo_hash:
-                raise ValueError("[Failsafe] CRITICAL: EXPECTED_T212_DEMO_KEY_HASH is not set in a Demo/Testnet environment! This is strictly forbidden.")
+                raise Trading212FailsafeError("[Failsafe] CRITICAL: EXPECTED_T212_DEMO_KEY_HASH is not set in a Demo/Testnet environment! This is strictly forbidden.")
             if expected_live_hash and key_hash == expected_live_hash:
-                raise ValueError("[Failsafe] CRITICAL: Trading 212 Live API key/secret detected in Demo/Testnet environment! Shutting down immediately.")
+                raise Trading212FailsafeError("[Failsafe] CRITICAL: Trading 212 Live API key/secret detected in Demo/Testnet environment! Shutting down immediately.")
             if key_hash != expected_demo_hash:
-                raise ValueError("[Failsafe] CRITICAL: Trading 212 API key/secret does not match EXPECTED_T212_DEMO_KEY_HASH in Demo/Testnet environment! Shutting down immediately.")
+                raise Trading212FailsafeError("[Failsafe] CRITICAL: Trading 212 API key/secret does not match EXPECTED_T212_DEMO_KEY_HASH in Demo/Testnet environment! Shutting down immediately.")

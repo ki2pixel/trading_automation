@@ -10,7 +10,7 @@ import hmac
 import hashlib
 import uuid
 from datetime import date, datetime, time as dt_time, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 import asyncpg
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -24,7 +24,10 @@ from backtest_engine.live.paper_trading.reporting import (
     PERFORMANCE_REFERENCE_SINCE,
     T212_FEE_RATE,
     Transaction,
+    compute_kpis,
     compute_portfolio_performance,
+    max_drawdown as compute_max_drawdown,
+    pair_trades_fifo,
 )
 
 router = APIRouter(prefix="/api")
@@ -493,7 +496,14 @@ async def update_config(config_id: int, payload: ConfigUpdate):
     pool = await _get_pool()
     try:
         run_status = "active" if payload.is_active else "inactive"
+        asset_to_invalidate = None
         async with pool.acquire() as conn:
+            asset_row = await conn.fetchrow(
+                "SELECT LOWER(asset) AS asset FROM paper_strategy_configs WHERE id = $1",
+                config_id,
+            )
+            if asset_row is not None:
+                asset_to_invalidate = str(asset_row["asset"]).lower()
             if payload.indicator_params is not None:
                 params_json = json.dumps(payload.indicator_params.model_dump(exclude_none=True))
                 result = await conn.execute(
@@ -520,7 +530,18 @@ async def update_config(config_id: int, payload: ConfigUpdate):
             # asyncpg execute returns status string like "UPDATE 1"
             if result == "UPDATE 0":
                 raise HTTPException(status_code=404, detail="Config not found")
-            return {"status": "success", "message": "Configuration updated"}
+        if asset_to_invalidate:
+            try:
+                from backtest_engine.live.connection import get_async_redis_client
+                redis_client = get_async_redis_client()
+                if redis_client:
+                    await asyncio.wait_for(
+                        redis_client.delete(f"perf_metrics:{asset_to_invalidate}"),
+                        timeout=REDIS_CACHE_TIMEOUT,
+                    )
+            except Exception as exc:
+                logger.debug("[API] /configs: metrics cache invalidation failed: %s", exc)
+        return {"status": "success", "message": "Configuration updated"}
     except HTTPException:
         raise
     except asyncpg.PostgresError as e:
@@ -928,12 +949,28 @@ async def get_performance_metrics(ticker: str):
     pool = await _get_pool()
     try:
         async with pool.acquire() as conn:
-            # 1. Fetch configs to read initial capital
+            # 1. Deterministic aggregate initial capital across all strategies on the asset.
             config_row = await conn.fetchrow(
-                "SELECT initial_capital FROM paper_strategy_configs WHERE LOWER(asset) = LOWER($1)",
+                "SELECT COALESCE(SUM(initial_capital), 0) AS initial_capital "
+                "FROM paper_strategy_configs WHERE LOWER(asset) = LOWER($1)",
                 ticker
             )
-            initial_capital = float(config_row["initial_capital"]) if config_row else 1000.0
+            raw_initial_capital = config_row["initial_capital"] if config_row else None
+            initial_capital = Decimal("1000")
+            if raw_initial_capital is not None:
+                try:
+                    candidate_capital = (
+                        raw_initial_capital
+                        if isinstance(raw_initial_capital, Decimal)
+                        else Decimal(str(raw_initial_capital))
+                    )
+                    if candidate_capital.is_finite() and candidate_capital > Decimal("0"):
+                        initial_capital = candidate_capital
+                except (InvalidOperation, TypeError, ValueError):
+                    logger.warning(
+                        "[API] /performance/metrics: invalid initial_capital for %s; using default",
+                        ticker,
+                    )
             
             # 2. Fetch candles (limit 5000 to have a complete picture)
             candle_rows = await conn.fetch(
@@ -947,10 +984,10 @@ async def get_performance_metrics(ticker: str):
             candles = [
                 {
                     "time": int(r["timestamp_minute"].replace(tzinfo=timezone.utc).timestamp()),
-                    "open": float(r["open"]),
-                    "high": float(r["high"]),
-                    "low": float(r["low"]),
-                    "close": float(r["close"]),
+                    "open": r["open"],
+                    "high": r["high"],
+                    "low": r["low"],
+                    "close": r["close"],
                 } for r in reversed(candle_rows)
             ]
             
@@ -962,28 +999,43 @@ async def get_performance_metrics(ticker: str):
                     "current_drawdown": 0.0,
                     "net_profit": 0.0,
                     "total_trades": 0,
+                    "orphan_sells_count": 0,
                     "strategy_curve": [],
                     "buy_hold_curve": []
                 }
                 
-            # 3. Fetch Transactions matching this asset
+            # 3. Fetch transactions with deterministic ordering and strategy identity.
             tx_rows = await conn.fetch(
-                "SELECT timestamp, action, qty, price, total_value "
+                "SELECT id, asset, strategy_name, timestamp, action, qty, price, total_value "
                 "FROM paper_transactions "
                 "WHERE LOWER(asset) = LOWER($1) "
-                "ORDER BY timestamp ASC",
+                "ORDER BY timestamp ASC, id ASC",
                 ticker
             )
-            
-            txs = [
-                {
-                    "timestamp_ms": r["timestamp"].replace(tzinfo=timezone.utc).timestamp() * 1000,
-                    "action": r["action"],
-                    "qty": float(r["qty"]),
-                    "price": float(r["price"]),
-                    "total_value": float(r["total_value"])
-                } for r in tx_rows
-            ]
+
+            txs = []
+            for r in tx_rows:
+                row = dict(r)
+                ts = row.get("timestamp")
+                if ts is not None and ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                txs.append(
+                    {
+                        "id": row.get("id"),
+                        "asset": row.get("asset") or ticker,
+                        "strategy_name": row.get("strategy_name") or "default",
+                        "timestamp": ts,
+                        "timestamp_ms": (
+                            ts.timestamp() * 1000
+                            if ts is not None
+                            else row.get("timestamp_ms")
+                        ),
+                        "action": row["action"],
+                        "qty": row["qty"],
+                        "price": row["price"],
+                        "total_value": row["total_value"],
+                    }
+                )
             
         # 2. Cache miss -> compute in thread pool (non-blocking)
         result = await asyncio.to_thread(
@@ -1004,118 +1056,162 @@ async def get_performance_metrics(ticker: str):
         raise HTTPException(status_code=500, detail="Database error calculating performance metrics")
 
 
-def _compute_performance_metrics_sync(initial_capital: float, candles: list, txs: list) -> dict:
-    # 4. FIFO closed trade analysis
-    buy_queue = []
-    closed_trades = []
-    
-    for tx in txs:
-        if tx["action"] == 'BUY':
-            buy_queue.append({"qty": tx["qty"], "price": tx["price"]})
-        elif tx["action"] == 'SELL':
-            sell_qty = tx["qty"]
-            total_buy_cost = 0.0
-            
-            while sell_qty > 0 and buy_queue:
-                oldest_buy = buy_queue[0]
-                if oldest_buy["qty"] <= sell_qty:
-                    total_buy_cost += oldest_buy["qty"] * oldest_buy["price"]
-                    sell_qty -= oldest_buy["qty"]
-                    buy_queue.pop(0)
-                else:
-                    total_buy_cost += sell_qty * oldest_buy["price"]
-                    oldest_buy["qty"] -= sell_qty
-                    sell_qty = 0.0
-                    
-            sell_revenue = tx["total_value"]
-            pnl = sell_revenue - total_buy_cost
-            closed_trades.append({"pnl": pnl, "cost_basis": total_buy_cost})
-            
-    # Compute KPI metrics
-    wins = 0
-    total_profit = 0.0
-    total_losses = 0.0
-    net_profit = 0.0
-    
-    for t in closed_trades:
-        pnl = t["pnl"]
-        net_profit += pnl
-        if pnl > 0:
-            wins += 1
-            total_profit += pnl
+def _compute_performance_metrics_sync(initial_capital: Decimal, candles: list, txs: list) -> dict:
+    """Compute ticker metrics with Decimal-reporting FIFO separated by strategy."""
+    zero = Decimal("0")
+
+    def _dec(value: Any, default: Decimal = zero) -> Decimal:
+        if value is None:
+            return default
+        if isinstance(value, Decimal):
+            result = value
         else:
-            total_losses += abs(pnl)
-            
-    total_trades = len(closed_trades)
-    win_rate = float(wins) / total_trades if total_trades > 0 else 0.0
-    
-    if total_losses > 0:
-        profit_factor = total_profit / total_losses
+            try:
+                result = Decimal(str(value))
+            except (InvalidOperation, TypeError, ValueError):
+                return default
+        return result if result.is_finite() else default
+
+    def _tx_datetime(tx: dict, fallback_index: int) -> datetime:
+        ts = tx.get("timestamp")
+        if isinstance(ts, datetime):
+            return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+        if isinstance(ts, str) and ts.strip():
+            try:
+                parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+            except ValueError:
+                pass
+        ts_ms = tx.get("timestamp_ms")
+        if ts_ms is not None:
+            try:
+                return datetime.fromtimestamp(float(ts_ms) / 1000.0, tz=timezone.utc)
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        return datetime.fromtimestamp(fallback_index, tz=timezone.utc)
+
+    indexed_txs = list(enumerate(txs))
+    normalized: list[tuple[datetime, int, int, dict]] = []
+    for original_index, tx in indexed_txs:
+        ts = _tx_datetime(tx, original_index)
+        raw_id = tx.get("id")
+        try:
+            id_key = int(raw_id) if raw_id is not None else original_index
+        except (TypeError, ValueError):
+            id_key = original_index
+        normalized.append((ts, id_key, original_index, tx))
+    normalized.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    report_transactions: list[Transaction] = []
+    ordered_txs: list[tuple[datetime, dict]] = []
+    for ts, _id_key, _idx, tx in normalized:
+        action = str(tx.get("action", "")).upper()
+        qty = _dec(tx.get("qty"))
+        price = _dec(tx.get("price"))
+        total_value = _dec(tx.get("total_value"))
+        strategy_name = str(tx.get("strategy_name") or "default")
+        report_transactions.append(
+            Transaction(
+                timestamp=ts,
+                asset=str(tx.get("asset") or "_"),
+                strategy_name=strategy_name,
+                action=action,
+                qty=qty,
+                price=price,
+                total_value=total_value,
+            )
+        )
+        ordered_txs.append((ts, tx))
+
+    # FIFO is computed on the full history, grouped by (asset, strategy_name) inside
+    # reporting. Only the equity/drawdown curve is bounded to the candle window;
+    # metrics keep the full historical trades and orphans.
+    pairing = pair_trades_fifo(report_transactions)
+    candles_ordered = sorted(candles, key=lambda c: c["time"])
+    all_trades = pairing.trades
+    selected_orphans = pairing.orphans
+    kpis = compute_kpis(all_trades)
+
+    total_trades = kpis.trades_count
+    win_rate = (
+        float(Decimal(kpis.wins) / Decimal(total_trades))
+        if total_trades
+        else 0.0
+    )
+    if total_trades == 0:
+        profit_factor: float | None = 1.0
+    elif kpis.profit_factor is None:
+        profit_factor = None if kpis.gross_profit > 0 else 1.0
     else:
-        profit_factor = None if total_profit > 0 else 1.0
-        
-    # 5. Reconstruct Account Value Curves over candle intervals
-    cash = initial_capital
-    qty = 0.0
+        profit_factor = float(kpis.profit_factor)
+    net_profit = float(kpis.net_pnl)
+
+    # Equity curve: initial capital aggregated over configs; opening balance at the
+    # first candle is obtained by replaying all prior transactions before that candle.
+    initial = _dec(initial_capital)
+    cash = initial
+    qty = zero
     tx_idx = 0
-    
-    strategy_curve = []
-    buy_hold_curve = []
-    
-    first_buy_price = None
-    if txs and txs[0]["action"] == 'BUY':
-        first_buy_price = txs[0]["price"]
-        
-    for c in candles:
-        candle_time_ms = c["time"] * 1000
-        
-        # Process any transactions that occurred up to this candle's timestamp
-        while tx_idx < len(txs) and txs[tx_idx]["timestamp_ms"] <= candle_time_ms:
-            tx = txs[tx_idx]
-            if tx["action"] == 'BUY':
-                cash -= tx["total_value"]
-                qty += tx["qty"]
-                if first_buy_price is None:
-                    first_buy_price = tx["price"]
-            elif tx["action"] == 'SELL':
-                cash += tx["total_value"]
-                qty -= tx["qty"]
+    window_first_close: Decimal | None = (
+        _dec(candles_ordered[0].get("close")) if candles_ordered else None
+    )
+
+    strategy_curve: list[dict[str, Any]] = []
+    buy_hold_curve: list[dict[str, Any]] = []
+    drawdown_curve: list[tuple[datetime, Decimal]] = []
+    peak = None
+    current_drawdown = zero
+    max_drawdown_pct = zero
+
+    for c in candles_ordered:
+        candle_time = datetime.fromtimestamp(int(c["time"]), tz=timezone.utc)
+        while tx_idx < len(ordered_txs) and ordered_txs[tx_idx][0] <= candle_time:
+            _ts, tx = ordered_txs[tx_idx]
+            action = str(tx.get("action", "")).upper()
+            total_value = _dec(tx.get("total_value"))
+            tx_qty = _dec(tx.get("qty"))
+            if action == "BUY":
+                cash -= total_value
+                qty += tx_qty
+            elif action == "SELL":
+                cash += total_value
+                qty -= tx_qty
             tx_idx += 1
-            
-        current_nav = cash + qty * c["close"]
-        strategy_curve.append({"time": c["time"], "value": current_nav})
-        
-        bh_nav = initial_capital
-        if first_buy_price is not None and first_buy_price > 0:
-            bh_nav = initial_capital * (c["close"] / first_buy_price)
-        buy_hold_curve.append({"time": c["time"], "value": bh_nav})
-        
-    # Calculate Drawdowns
-    peak = -float('inf')
-    max_drawdown = 0.0
-    current_drawdown = 0.0
-    
-    for pt in strategy_curve:
-        val = pt["value"]
-        if val > peak:
-            peak = val
-        dd = ((peak - val) / peak) * 100.0 if peak > 0 else 0.0
-        if dd > max_drawdown:
-            max_drawdown = dd
-        current_drawdown = dd
-        
-    # Replace infinity with None for standard JSON compliance
-    pf_val = None if profit_factor == float('inf') or profit_factor is None else profit_factor
-    
+
+        close_price = _dec(c.get("close"))
+        current_nav = cash + qty * close_price
+        strategy_curve.append({"time": c["time"], "value": float(current_nav)})
+        drawdown_curve.append((candle_time, current_nav))
+
+        if window_first_close is not None and window_first_close > zero:
+            bh_nav = initial * (close_price / window_first_close)
+        else:
+            bh_nav = initial
+        buy_hold_curve.append({"time": c["time"], "value": float(bh_nav)})
+
+        if peak is None or current_nav > peak:
+            peak = current_nav
+        if peak is not None and peak > zero:
+            dd_pct = ((peak - current_nav) / peak) * Decimal("100")
+            current_drawdown = dd_pct
+            if dd_pct > max_drawdown_pct:
+                max_drawdown_pct = dd_pct
+        else:
+            current_drawdown = zero
+
+    if drawdown_curve:
+        max_drawdown_pct = compute_max_drawdown(drawdown_curve).max_pct
+
     return {
         "win_rate": win_rate,
-        "profit_factor": pf_val,
-        "max_drawdown": max_drawdown,
-        "current_drawdown": current_drawdown,
+        "profit_factor": profit_factor,
+        "max_drawdown": float(max_drawdown_pct),
+        "current_drawdown": float(current_drawdown),
         "net_profit": net_profit,
         "total_trades": total_trades,
+        "orphan_sells_count": len(selected_orphans),
         "strategy_curve": strategy_curve,
-        "buy_hold_curve": buy_hold_curve
+        "buy_hold_curve": buy_hold_curve,
     }
 
 

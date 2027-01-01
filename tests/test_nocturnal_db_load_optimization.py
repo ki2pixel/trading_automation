@@ -138,6 +138,8 @@ def test_t212_write_cache_throttles_candles_delete_within_hour(tmp_path):
     assert CANDLES_PURGE_INTERVAL_SECONDS == 3600.0
 
     with (
+        patch.object(Trading212PriceIngestor, "_is_market_open", return_value=True),
+        patch.dict("os.environ", {"DATABASE_URL": "postgresql://mock_url"}),
         patch("backtest_engine.live.trading212.ingestor.get_db_connection", return_value=mock_cm),
         patch("backtest_engine.live.trading212.ingestor.get_redis_client", return_value=None),
     ):
@@ -167,6 +169,8 @@ def test_t212_write_cache_commit_failure_does_not_mark_purge_gate(tmp_path):
 
     # When: _write_cache tente de purger mais le commit echoue
     with (
+        patch.object(Trading212PriceIngestor, "_is_market_open", return_value=True),
+        patch.dict("os.environ", {"DATABASE_URL": "postgresql://mock_url"}),
         patch("backtest_engine.live.trading212.ingestor.get_db_connection", return_value=mock_cm),
         patch("backtest_engine.live.trading212.ingestor.get_redis_client", return_value=None),
     ):

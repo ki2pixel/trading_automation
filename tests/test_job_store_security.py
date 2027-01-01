@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from decimal import Decimal
 import pytest
 from pathlib import Path
 from unittest.mock import patch
@@ -112,30 +113,32 @@ def test_environment_failsafe():
     demo_hash = hashlib.sha256(demo_key.encode("utf-8")).hexdigest()
 
     # Trading 212 Failsafe Checks
-    with patch.dict(os.environ, {
+    with patch("dotenv.load_dotenv"), patch.dict(os.environ, {
         "T212_API_KEY_ID": "key_id",
         "T212_API_SECRET": demo_key,
         "T212_ENV": "live",
+        "T212_INGESTOR_ENV": "live",
         "EXPECTED_T212_DEMO_KEY_HASH": demo_hash,
         "EXPECTED_T212_LIVE_KEY_HASH": live_hash,
         "T212_LIVE_API_KEY_ID": "",
         "T212_LIVE_API_SECRET": ""
     }):
-        config = Trading212Config()
+        config = Trading212Config(dotenv_path="/nonexistent_env")
         with pytest.raises(ValueError) as exc_info:
             config.validate()
         assert "Demo API key/secret detected in Live environment" in str(exc_info.value)
 
-    with patch.dict(os.environ, {
+    with patch("dotenv.load_dotenv"), patch.dict(os.environ, {
         "T212_API_KEY_ID": "key_id",
         "T212_API_SECRET": live_key,
         "T212_ENV": "demo",
+        "T212_INGESTOR_ENV": "demo",
         "EXPECTED_T212_DEMO_KEY_HASH": demo_hash,
         "EXPECTED_T212_LIVE_KEY_HASH": live_hash,
         "T212_DEMO_API_KEY_ID": "",
         "T212_DEMO_API_SECRET": ""
     }):
-        config = Trading212Config()
+        config = Trading212Config(dotenv_path="/nonexistent_env")
         with pytest.raises(ValueError) as exc_info:
             config.validate()
         assert "Live API key/secret detected in Demo/Testnet environment" in str(exc_info.value)
@@ -194,7 +197,9 @@ def test_trading212_idempotency_and_reconciliation():
             mock_req.return_value.json.return_value = {"id": 111, "status": "NEW"}
 
             with patch.object(client, "get_positions", return_value=[]):
-                res1 = client.place_market_order("AAPL_US_EQ", 1.5)
+                res1 = client.place_market_order(
+                    "AAPL_US_EQ", 1.5, reference_price=Decimal("150")
+                )
                 assert res1["id"] == 111
 
                 # Lock is per environment/account/ticker with a TTL covering broker attempts
@@ -204,9 +209,12 @@ def test_trading212_idempotency_and_reconciliation():
                 assert kwargs["ex"] == 120
                 assert kwargs["nx"] is True
 
-        with pytest.raises(ValueError) as exc_info:
-            client.place_market_order("AAPL_US_EQ", 1.5)
-        assert "Duplicate concurrent order blocked" in str(exc_info.value)
+        with patch.object(client, "_request") as duplicate_req:
+            with pytest.raises(ValueError) as exc_info:
+                client.place_market_order(
+                    "AAPL_US_EQ", 1.5, reference_price=Decimal("150")
+                )
+            assert "Duplicate concurrent order blocked" in str(exc_info.value)
 
     mock_redis.set.side_effect = [True]
 
@@ -224,7 +232,9 @@ def test_trading212_idempotency_and_reconciliation():
             ]):
                 from backtest_engine.live.trading212.client import Trading212OrderUncertainError
                 with pytest.raises(Trading212OrderUncertainError):
-                    client.place_market_order("AAPL_US_EQ", 1.5)
+                    client.place_market_order(
+                        "AAPL_US_EQ", 1.5, reference_price=Decimal("150")
+                    )
 
                 # One POST only: no blind replay after an ambiguous timeout.
                 assert mock_req.call_count == 2

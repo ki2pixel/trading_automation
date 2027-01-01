@@ -19,6 +19,19 @@ _trading_suspended: bool = False
 _LEGACY_STATE_KEY = "trading:suspended"
 
 
+def is_distributed_kill_switch_required() -> bool:
+    """Return True when trading must fail closed without a distributed Kill Switch."""
+    explicit = os.getenv("KILL_SWITCH_REQUIRED", "").strip().lower()
+    if explicit in ("1", "true", "yes", "on"):
+        return True
+    if explicit in ("0", "false", "no", "off"):
+        return False
+    if os.getenv("REDIS_URL"):
+        return True
+    environment = os.getenv("ENVIRONMENT", "").strip().lower()
+    return environment == "production" or bool(os.getenv("RENDER"))
+
+
 class KillSwitchStateError(RuntimeError):
     """Raised when a distributed Kill Switch state transition cannot be persisted."""
 
@@ -206,6 +219,16 @@ def get_kill_switch_status(redis_client: Any = None) -> KillSwitchStatus:
     """Read the canonical distributed state and synchronize the local state."""
     client = redis_client if redis_client is not None else _get_redis_client()
     if client is None:
+        if is_distributed_kill_switch_required():
+            status = _new_status(
+                suspended=True,
+                source="redis_unavailable",
+                reason="Distributed Kill Switch is required but Redis is unavailable",
+                distributed=True,
+                healthy=False,
+            )
+            set_trading_suspended(True)
+            return status
         return _new_status(
             suspended=is_trading_suspended(),
             source="local",
@@ -310,61 +333,134 @@ class KillSwitchListener:
     def __init__(self, engine: Any, redis_url: Optional[str] = None) -> None:
         self.engine = engine
         self.redis_url = redis_url or os.getenv("REDIS_URL")
+        secondary_url = os.getenv("REDIS_URL_2")
+        urls: list[str] = []
+        for candidate in (self.redis_url, secondary_url):
+            if candidate and candidate not in urls:
+                urls.append(candidate)
+        self.redis_urls = urls
         self.redis_client: Optional[aioredis.Redis] = None
-        self._listener_task: Optional[asyncio.Task[None]] = None
+        self._listener_tasks: list[asyncio.Task[None]] = []
         self._running = False
         self.channel = get_kill_switch_channel()
+        self._last_suspend_event_id: Optional[str] = None
+        self._command_lock = asyncio.Lock()
+
+    async def _probe_redis(self, url: str, secondary: bool = False) -> bool:
+        """Check that a Redis instance answers PING before declaring the listener ready."""
+        client: Optional[aioredis.Redis] = None
+        try:
+            client = aioredis.from_url(
+                url, **self._redis_connection_kwargs(url, secondary=secondary)
+            )
+            await asyncio.wait_for(client.ping(), timeout=NETWORK_TIMEOUT_DEFAULT)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "[KillSwitch] Redis readiness probe failed (%s).",
+                type(exc).__name__,
+            )
+            return False
+        finally:
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
 
     async def start(self) -> None:
-        """Start the Pub/Sub listener in the background."""
-        if not self.redis_url:
+        """Start Pub/Sub listeners on primary and secondary Redis when configured."""
+        if not self.redis_urls:
+            if is_distributed_kill_switch_required():
+                raise KillSwitchStateError(
+                    "Distributed Kill Switch is required but REDIS_URL is not configured"
+                )
             logger.warning("[KillSwitch] REDIS_URL is not set. Kill Switch is running in local-only mode.")
             return
 
+        ready = False
+        for index, url in enumerate(self.redis_urls):
+            if await self._probe_redis(url, secondary=index > 0):
+                ready = True
+                break
+        if not ready and is_distributed_kill_switch_required():
+            raise KillSwitchStateError(
+                "Distributed Kill Switch is required but no Redis instance is reachable"
+            )
+        if not ready:
+            logger.warning(
+                "[KillSwitch] No Redis instance reachable at startup; listener will keep reconnecting."
+            )
+
         self._running = True
-        self._listener_task = asyncio.create_task(self._listen_loop())
-        logger.info("[KillSwitch] Asynchronous ESMA RTS 6 listener started for channel '%s'.", self.channel)
+        self._listener_tasks = [
+            asyncio.create_task(self._listen_url(url, index))
+            for index, url in enumerate(self.redis_urls)
+        ]
+        logger.info(
+            "[KillSwitch] Asynchronous ESMA RTS 6 listener started for channel '%s' (%d Redis instance(s)).",
+            self.channel,
+            len(self._listener_tasks),
+        )
 
     async def stop(self) -> None:
-        """Stop the background listener."""
+        """Stop the background listeners."""
         self._running = False
-        if self._listener_task is None:
+        if not self._listener_tasks:
             return
 
-        self._listener_task.cancel()
-        try:
-            await self._listener_task
-        except asyncio.CancelledError:
-            pass
+        for task in self._listener_tasks:
+            task.cancel()
+        for task in self._listener_tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._listener_tasks = []
         logger.info("[KillSwitch] Kill Switch listener stopped.")
 
-    def _redis_connection_kwargs(self) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {
-            "decode_responses": True,
-            "socket_timeout": NETWORK_TIMEOUT_DEFAULT,
-            "socket_connect_timeout": NETWORK_TIMEOUT_DEFAULT,
-            "health_check_interval": 30,
-            "socket_keepalive": True,
-        }
-        redis_user = os.getenv("REDIS_USER")
-        redis_password = os.getenv("REDIS_PASSWORD")
-        if redis_user:
-            kwargs["username"] = redis_user
-        if redis_password:
-            kwargs["password"] = redis_password
+    def _redis_connection_kwargs(
+        self,
+        url: Optional[str] = None,
+        *,
+        secondary: bool = False,
+    ) -> dict[str, Any]:
+        from backtest_engine.live.connection import _redis_connection_kwargs as build_kwargs
+
+        kwargs = build_kwargs(
+            url or self.redis_url or "",
+            secondary=secondary,
+            async_client=True,
+        )
+        kwargs.pop("max_connections", None)
+        kwargs.pop("retry_on_timeout", None)
+        kwargs.update(
+            {
+                "socket_timeout": NETWORK_TIMEOUT_DEFAULT,
+                "socket_connect_timeout": NETWORK_TIMEOUT_DEFAULT,
+                "health_check_interval": 30,
+                "socket_keepalive": True,
+            }
+        )
         return kwargs
 
-    async def _listen_loop(self) -> None:
+    async def _listen_url(self, url: str, instance_index: int) -> None:
         while self._running:
-            self.redis_client = None
+            client: Optional[aioredis.Redis] = None
             try:
-                self.redis_client = aioredis.from_url(
-                    self.redis_url,
-                    **self._redis_connection_kwargs(),
+                client = aioredis.from_url(
+                    url,
+                    **self._redis_connection_kwargs(url, secondary=instance_index > 0),
                 )
-                pubsub = self.redis_client.pubsub()
+                if instance_index == 0:
+                    self.redis_client = client
+                pubsub = client.pubsub()
                 await pubsub.subscribe(self.channel)
-                logger.info("[KillSwitch] Subscribed to Redis channel '%s'.", self.channel)
+                logger.info(
+                    "[KillSwitch] Subscribed to Redis channel '%s' on instance %d.",
+                    self.channel,
+                    instance_index,
+                )
 
                 while self._running:
                     message = await pubsub.get_message(
@@ -380,17 +476,25 @@ class KillSwitchListener:
             except (RedisError, OSError) as exc:
                 if not self._running:
                     return
-                logger.info("[KillSwitch] Redis connection lost (%s). Reconnecting in 5 seconds...", exc)
+                logger.info(
+                    "[KillSwitch] Redis instance %d connection lost (%s). Reconnecting in 5 seconds...",
+                    instance_index,
+                    type(exc).__name__,
+                )
                 await asyncio.sleep(5)
             except Exception as exc:
                 if not self._running:
                     return
-                logger.exception("[KillSwitch] Unexpected listener error: %s. Retrying in 5 seconds...", exc)
+                logger.exception(
+                    "[KillSwitch] Unexpected listener error on instance %d: %s. Retrying in 5 seconds...",
+                    instance_index,
+                    exc,
+                )
                 await asyncio.sleep(5)
             finally:
-                if self.redis_client is not None:
+                if client is not None:
                     try:
-                        await self.redis_client.aclose()
+                        await client.aclose()
                     except Exception:
                         pass
 
@@ -404,57 +508,92 @@ class KillSwitchListener:
             await self.trigger_kill()
             return
 
-        if raw_command in {"SUSPEND", "RESUME"}:
+        if raw_command == "SUSPEND":
+            async with self._command_lock:
+                status = await get_kill_switch_status_async()
+                event_id = getattr(status, "event_id", None)
+                if event_id is not None and event_id == self._last_suspend_event_id:
+                    logger.debug(
+                        "[KillSwitch] Duplicate SUSPEND ignored for event_id=%s.",
+                        event_id,
+                    )
+                    return
+                self._last_suspend_event_id = event_id
+            logger.info(
+                "[KillSwitch] Distributed SUSPEND synchronized: status=%s source=%s event_id=%s",
+                "suspended" if status.suspended else "active",
+                status.source,
+                status.event_id,
+            )
+            cancel_failures = await self._cancel_open_broker_orders()
+            if cancel_failures:
+                logger.critical(
+                    "[KillSwitch] SUSPEND applied but %d broker cancellation failure(s): %s",
+                    len(cancel_failures),
+                    "; ".join(cancel_failures),
+                )
+            return
+
+        if raw_command == "RESUME":
+            self._last_suspend_event_id = None
             status = await get_kill_switch_status_async()
             logger.info(
-                "[KillSwitch] Distributed state synchronized: status=%s source=%s event_id=%s",
+                "[KillSwitch] Distributed RESUME synchronized: status=%s source=%s event_id=%s",
                 "suspended" if status.suspended else "active",
                 status.source,
                 status.event_id,
             )
 
+    async def _cancel_open_broker_orders(self) -> list[str]:
+        cancel_failures: list[str] = []
+        if not (self.engine and getattr(self.engine, "t212_client", None)):
+            return cancel_failures
+
+        client = self.engine.t212_client
+        try:
+            logger.info("[KillSwitch] Cancelling all Trading 212 open orders...")
+            orders = await asyncio.to_thread(client.get_pending_orders)
+            cancelled_count = 0
+            for order in orders:
+                order_id = order.get("id") or order.get("orderId")
+                if order_id in (None, ""):
+                    cancel_failures.append(f"T212 order without id: {order}")
+                    continue
+                try:
+                    logger.info("[KillSwitch] Cancelling Trading 212 order: %s...", order_id)
+                    await asyncio.to_thread(client.cancel_order, str(order_id))
+                    cancelled_count += 1
+                except Exception as order_exc:
+                    cancel_failures.append(f"T212 order {order_id}: {order_exc}")
+                    logger.exception("[KillSwitch] Failed to cancel Trading 212 order %s", order_id)
+            if not cancel_failures:
+                logger.info(
+                    "[KillSwitch] All Trading 212 open orders successfully cancelled (%d order(s)).",
+                    cancelled_count,
+                )
+            else:
+                logger.error(
+                    "[KillSwitch] Trading 212 cancellation incomplete: %d cancelled, %d failure(s).",
+                    cancelled_count,
+                    len(cancel_failures),
+                )
+        except Exception as e:
+            cancel_failures.append(f"T212: {e}")
+            logger.exception("[KillSwitch] Failed to cancel Trading 212 orders")
+        return cancel_failures
+
     async def trigger_kill(self) -> None:
         """Persist the emergency suspension and cancel all configured open orders."""
         try:
-            await suspend_trading("Emergency KILL command", "redis_command")
+            status = await suspend_trading("Emergency KILL command", "redis_command")
+            event_id = getattr(status, "event_id", None)
+            if isinstance(event_id, str):
+                # Avoid double cancellation when the echoed SUSPEND reaches both listeners.
+                self._last_suspend_event_id = event_id
         except KillSwitchStateError:
             logger.exception("[KillSwitch] Failed to persist distributed emergency suspension")
 
-        cancel_failures: list[str] = []
-
-        if self.engine and getattr(self.engine, "t212_client", None):
-            client = self.engine.t212_client
-            try:
-                logger.info("[KillSwitch] Cancelling all Trading 212 open orders...")
-                orders = await asyncio.to_thread(client.get_pending_orders)
-                cancelled_count = 0
-                for order in orders:
-                    order_id = order.get("id") or order.get("orderId")
-                    if order_id in (None, ""):
-                        cancel_failures.append(f"T212 order without id: {order}")
-                        continue
-                    try:
-                        logger.info("[KillSwitch] Cancelling Trading 212 order: %s...", order_id)
-                        await asyncio.to_thread(client.cancel_order, str(order_id))
-                        cancelled_count += 1
-                    except Exception as order_exc:
-                        cancel_failures.append(f"T212 order {order_id}: {order_exc}")
-                        logger.exception("[KillSwitch] Failed to cancel Trading 212 order %s", order_id)
-                if not cancel_failures:
-                    logger.info(
-                        "[KillSwitch] All Trading 212 open orders successfully cancelled (%d order(s)).",
-                        cancelled_count,
-                    )
-                else:
-                    logger.error(
-                        "[KillSwitch] Trading 212 cancellation incomplete: %d cancelled, %d failure(s).",
-                        cancelled_count,
-                        len(cancel_failures),
-                    )
-            except Exception as e:
-                cancel_failures.append(f"T212: {e}")
-                logger.exception("[KillSwitch] Failed to cancel Trading 212 orders")
-
+        cancel_failures = await self._cancel_open_broker_orders()
         await asyncio.to_thread(_write_confirmation)
 
         # C2-FIX: CRITICAL alert if cancel operations failed while state is suspended

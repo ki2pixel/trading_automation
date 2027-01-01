@@ -1,5 +1,6 @@
 import os
 import json
+import logging
 import pytest
 from unittest.mock import MagicMock, patch
 from decimal import Decimal
@@ -15,6 +16,8 @@ from backtest_engine.live.paper_trading.execution_guards import (
 from backtest_engine.broker import ExitOrchestrator, TrailingStopExitRule, BrokerSimulator
 from backtest_engine.strategy_registry import StrategyRegistry
 import backtest_engine.live.utils as utils
+
+logger = logging.getLogger(__name__)
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +68,7 @@ class TestSignalExecutor:
         assert entry[7] is None
         assert "42.0" in entry[8]  # serialized details
 
+    @patch.dict('os.environ', {"T212_PAPER_ROUTING_ENABLED": "true"})
     @patch('backtest_engine.live.connection.get_redis_client')
     def test_update_portfolio_nav_empty(self, mock_get_redis):
         mock_conn = MagicMock()
@@ -201,11 +205,11 @@ class TestSignalExecutor:
             )
             executor.evaluate_and_execute_strategies(mock_conn)
 
-        print("--- BUY TEST EXECUTE CALLS ---")
+        logger.debug("--- BUY TEST EXECUTE CALLS ---")
         for call in mock_cursor.execute.call_args_list:
-            print("SQL:", call[0][0])
+            logger.debug("SQL: %s", call[0][0])
             if len(call[0]) > 1:
-                print("PARAMS:", call[0][1])
+                logger.debug("PARAMS: %s", call[0][1])
 
         # Verify BUY was executed because long_entry_signal is True for idx[1] (last closed bar is index -2, i.e. idx[1])
         insert_calls = [
@@ -320,11 +324,11 @@ class TestSignalExecutor:
             )
             executor.evaluate_and_execute_strategies(mock_conn)
 
-        print("--- SELL TEST EXECUTE CALLS ---")
+        logger.debug("--- SELL TEST EXECUTE CALLS ---")
         for call in mock_cursor.execute.call_args_list:
-            print("SQL:", call[0][0])
+            logger.debug("SQL: %s", call[0][0])
             if len(call[0]) > 1:
-                print("PARAMS:", call[0][1])
+                logger.debug("PARAMS: %s", call[0][1])
 
         # Verify position was deleted (SELL executed)
         delete_calls = [

@@ -15,8 +15,8 @@ Le **Kill Switch** est le fusible général de l'infrastructure. Il arrête TOUT
 ```
 ┌──────────────────────────────────────────────────────┐
 │                  Redis Pub/Sub                        │
-│              channel: "URGENCY"                       │
-│  Messages: {"action": "suspend"} / {"action": "resume"}│
+│     channel: "<namespace>:kill_switch:urgency"        │
+│       Commandes: SUSPEND / RESUME / KILL              │
 └──────────┬──────────────────────────┬────────────────┘
            │                          │
     ┌──────▼──────┐            ┌──────▼──────┐
@@ -40,7 +40,7 @@ Le **Kill Switch** est le fusible général de l'infrastructure. Il arrête TOUT
 
 ### 1. KillSwitchListener — Écoute Redis Pub/Sub
 
-Le `KillSwitchListener` maintient une connexion persistante au canal Redis `URGENCY`. Configuration de résilience réseau imposée par §2.8 du référentiel technique :
+Le `KillSwitchListener` maintient une connexion persistante au canal `<namespace>:kill_switch:urgency` (namespace par défaut `paper_trader:paper`, surchargeable via `KILL_SWITCH_NAMESPACE`, `PAPER_TRADER_ENV` ou `ENVIRONMENT`). Il se connecte au Redis primaire et, si configuré, au secondaire `REDIS_URL_2`. Au démarrage, chaque client est sondé (`ping`) ; si le Kill Switch distribué est requis et qu'aucun Redis n'est joignable, le listener lève `KillSwitchStateError` (fail-closed). Les commandes `SUSPEND` sont dédupliquées par `event_id` afin qu'un écho Pub/Sub ne déclenche pas une double annulation. Configuration de résilience réseau imposée par §2.8 du référentiel technique :
 
 ```python
 # TCP keepalive OS-level + health check Redis
@@ -53,8 +53,10 @@ await listener.start()
 ```
 
 **Cycle de vie** :
-- **Connexion** → Subscribe au canal `URGENCY`
-- **Message reçu** → Parse l'action (`suspend` / `resume`), appelle `KillSwitchManager`
+- **Connexion** → Probe `ping` puis Subscribe au canal `<namespace>:kill_switch:urgency`
+- **Message `SUSPEND`** → Synchronise l'état distribué, déduplique par `event_id`, annule les ordres Trading 212 en attente
+- **Message `KILL`** → Déclenche `trigger_kill()` (suspension persistée + annulation, sans double annulation sur l'écho `SUSPEND`)
+- **Message `RESUME`** → Réinitialise la déduplication et synchronise l'état actif
 - **Déconnexion** → Reconnecte automatiquement et silencieusement (`logger.info`, pas de traceback — §2.3)
 - **Timeout Redis** → Logué comme warning, reconnexion automatique
 
@@ -75,7 +77,7 @@ En cas d'échec d'annulation d'un broker, le message d'erreur est loggé mais ne
 
 ### 3. PersistentKillSwitchStateEnforcer — Persistance Redis
 
-Garantit que l'état du Kill Switch survit aux redémarrages des workers. Utilise une clé Redis `kill_switch:state` avec une TTL configurable.
+Garantit que l'état du Kill Switch survit aux redémarrages des workers. Utilise la clé Redis `<namespace>:kill_switch:state` (état JSON avec `event_id`, `source`, `reason`, `updated_at`). En mode distribué requis, une lecture Redis impossible retourne un statut suspendu non sain (`healthy=False`) plutôt que d'autoriser le trading.
 
 ```
 ❌ Sans persistance Redis :
@@ -111,12 +113,17 @@ Le Kill Switch peut être activé automatiquement par :
 ### Déclenchement manuel
 
 ```bash
-# Via Redis CLI
-redis-cli PUBLISH URGENCY '{"action": "suspend", "source": "operator", "reason": "manual intervention"}'
+# Via Redis CLI — le listener attend des commandes brutes
+redis-cli PUBLISH paper_trader:paper:kill_switch:urgency SUSPEND
 
 # Reprise
-redis-cli PUBLISH URGENCY '{"action": "resume", "source": "operator"}'
+redis-cli PUBLISH paper_trader:paper:kill_switch:urgency RESUME
+
+# Arrêt d'urgence
+redis-cli PUBLISH paper_trader:paper:kill_switch:urgency KILL
 ```
+
+Les services d'exécution (`OrderExecutionService` et `SignalExecutor`) revérifient le Kill Switch avant chaque ordre broker ; la garde est également appliquée dans le client d'ordres pour les panic liquider.
 
 ---
 
@@ -128,7 +135,9 @@ redis-cli PUBLISH URGENCY '{"action": "resume", "source": "operator"}'
 | **§2.3 — Isolation des erreurs** | Exception broker A n'annule pas broker B |
 | **§2.3 — Pas de traceback sur déconnexion** | `logger.info` pour les timeouts Redis prévisibles |
 | **§2.8 — Reconnexion automatique** | Boucle `while True` avec backoff exponentiel |
-| **§2.9 — Close-Only après suspension** | Entrées bloquées, sorties autorisées |
+| **§2.9 — Close-Only après suspension** | Entrées bloquées, sorties autorisées via `allow_when_suspended=True` pour les panic liquider |
+| **Fail-closed distribué** | `KillSwitchStateError` si Redis requis indisponible; statut suspendu `healthy=False` si lecture impossible |
+| **Déduplication `SUSPEND`** | Un seul ensemble d'annulations par `event_id`; l'écho après `KILL` est ignoré |
 | **Audit trail** | Chaque transition loggée en JSON structuré dans `trading_audit.log` |
 
 ---

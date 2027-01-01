@@ -34,8 +34,12 @@ COPY run_paper_trader.py .
 # Ensure all files are readable and directories executable by any user
 RUN chmod -R 755 /app
 
-# Create cache directory
-RUN mkdir -p /app/cache
+# Create cache directory and run as a non-root user
+RUN mkdir -p /app/cache \
+    && useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 # Default environment variables
 ENV MALLOC_ARENA_MAX=2

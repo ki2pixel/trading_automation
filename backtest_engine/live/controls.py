@@ -87,9 +87,21 @@ class PreTradeController:
 
         # 2. Notional Exposure Check (cumulated position value)
         expected_position_qty = current_position_qty + quantity
+        current_exposure = abs(current_position_qty * price)
         expected_exposure = abs(expected_position_qty * price)
         exposure_pct = expected_exposure / current_nav
-        if exposure_pct > self.max_asset_pct_nav:
+        exposure_reduction_exempt = (
+            is_position_reducing and expected_exposure <= current_exposure
+        )
+        if exposure_reduction_exempt:
+            logger.info(
+                "[PTC] Notional exposure limit exempted for position-reducing order on %s "
+                "(current_exposure=%s, expected_exposure=%s).",
+                ticker,
+                current_exposure,
+                expected_exposure,
+            )
+        elif exposure_pct > self.max_asset_pct_nav:
             msg = (
                 f"[PTC] Notional Exposure Limit Violated: Cumulative exposure "
                 f"on {ticker} would be {expected_exposure:.2f} ({exposure_pct*100:.1f}% of NAV), "

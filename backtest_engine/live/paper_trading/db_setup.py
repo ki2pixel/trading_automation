@@ -1,3 +1,4 @@
+import logging
 import os
 import json
 from typing import Any
@@ -7,6 +8,8 @@ try:
     load_dotenv()
 except ImportError:
     pass
+
+logger = logging.getLogger("papertrader")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -418,7 +421,7 @@ def reconcile_allocated_balances(conn: Any) -> None:
 
 def init_db():
     if not DATABASE_URL:
-        print("[DB Setup] DATABASE_URL not set. Skipping setup.")
+        logger.info("[DB Setup] DATABASE_URL not set. Skipping setup.")
         return
 
     try:
@@ -805,7 +808,10 @@ def init_db():
                             """)
                             ambiguous_positions = cur.fetchall()
                             if ambiguous_positions:
-                                print(f"[DB Setup] WARNING: Found {len(ambiguous_positions)} ambiguous positions with multiple timeframe configs. Quarantining them to 'AMBIGUOUS'.")
+                                logger.warning(
+                                    "[DB Setup] Found %d ambiguous positions with multiple timeframe configs. Quarantining them to 'AMBIGUOUS'.",
+                                    len(ambiguous_positions),
+                                )
                                 cur.execute("""
                                     UPDATE paper_positions p
                                     SET timeframe = 'AMBIGUOUS'
@@ -840,7 +846,10 @@ def init_db():
                         """)
                         review_count = cur.rowcount
                         if review_count > 0:
-                            print(f"[DB Setup] AUDIT: Recorded {review_count} multi-timeframe positions for manual review.")
+                            logger.warning(
+                                "[DB Setup] AUDIT: Recorded %d multi-timeframe positions for manual review.",
+                                review_count,
+                            )
 
                         cur.execute("""
                             UPDATE paper_positions p
@@ -918,10 +927,10 @@ def init_db():
                 reconcile_allocated_balances(conn)
 
             conn.commit()
-            print("[DB Setup] Paper trading database schema initialized and seeded.")
+            logger.info("[DB Setup] Paper trading database schema initialized and seeded.")
     except Exception as e:
-        print(f"[DB Setup] Database setup failed: {e}")
-        raise e
+        logger.exception("[DB Setup] Database setup failed: %s", type(e).__name__)
+        raise
 
 if __name__ == "__main__":
     init_db()

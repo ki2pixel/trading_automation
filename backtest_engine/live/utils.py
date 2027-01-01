@@ -3,9 +3,11 @@ import ctypes.util
 import fcntl
 import os
 import json
+import tempfile
 import time
 import threading
 import logging
+from urllib.parse import urlparse
 from collections import Counter
 from datetime import date, datetime, timedelta
 import datetime as dt
@@ -15,6 +17,20 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 logger = logging.getLogger("papertrader")
 
 NETWORK_TIMEOUT_DEFAULT = 10.0
+
+
+def redact_url(url: str) -> str:
+    """Mask credentials and query strings from a URL before logging."""
+    if not isinstance(url, str) or not url:
+        return "<redacted-url>"
+    try:
+        parsed = urlparse(url)
+        if not parsed.scheme or not parsed.hostname:
+            return "<redacted-url>"
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://{parsed.hostname}{port}"
+    except Exception:
+        return "<redacted-url>"
 
 # Static validated mappings for the 21 unique assets to T212 EUR tickers
 T212_STATIC_MAPPING = {
@@ -280,16 +296,34 @@ def save_exchanges_cache(
         "fetched_at_utc": ts.astimezone(dt.timezone.utc).isoformat(),
         "exchanges": exchanges,
     }
-    tmp_path = f"{target_path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            json.dump(payload, f)
-            f.flush()
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-    os.replace(tmp_path, target_path)
-    return target_path
+    tmp_path = None
+    try:
+        target_dir = os.path.dirname(os.path.abspath(target_path)) or "."
+        os.makedirs(target_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_dir,
+            prefix=os.path.basename(target_path) + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                json.dump(payload, f)
+                f.flush()
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+        return target_path
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def load_exchanges_cache(
