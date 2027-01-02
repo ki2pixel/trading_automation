@@ -6,16 +6,17 @@
 
 ## Indicateurs disponibles
 
-| Indicateur | Fichier | LOC | Méthode | Stratégies associées |
+| Indicateur | Fichier | Lignes | Méthode | Stratégies associées |
 |:---|:---|:---|:---|:---|
 | **Hilbert Transform** | `hilbert_transform.py` | 302 | Numba JIT | `cybernetic_hilbert` |
-| **Lorentzian Classification** | `lorentzian_classification.py` | 926 | Numba JIT | `lorentzian_classification` |
-| **HMM Regime Filter** | `hmm_regime_filter.py` | 171 | Numpy | `hmm_regime_filter` |
-| **Adaptive Trend Classification** | `adaptive_trend_classification.py` | 312 | VectorBT | `adaptive_trend_classification` |
-| **MSL Trend** | `msl_trend.py` | 61 | VectorBT | `msl_trend` |
-| **Trend Type** | `trend_type.py` | 90 | VectorBT | `trend_type` |
-| **Pivot Retest** | `pivot_retest.py` | 184 | Numba JIT | `pivot_retest` |
-| **Momentum-Based Zigzag** | `momentum_based_zigzag.py` | 328 | Numba JIT | `momentum_based_zigzag` |
+| **Lorentzian Classification** | `lorentzian_classification.py` | 935 | Numba JIT | `lorentzian_classification` |
+| **HMM Regime Filter** | `hmm_regime_filter.py` | 180 | Numpy | `hmm_regime_filter` |
+| **Adaptive Trend Classification** | `adaptive_trend_classification.py` | 323 | VectorBT (lazy) | `adaptive_trend_classification` |
+| **MSL Trend** | `msl_trend.py` | 70 | VectorBT (lazy) | `msl_trend` |
+| **Trend Type** | `trend_type.py` | 99 | VectorBT (lazy) | `trend_type` |
+| **Pivot Retest** | `pivot_retest.py` | 193 | Numba JIT | `pivot_retest` |
+| **Momentum-Based Zigzag** | `momentum_based_zigzag.py` | 336 | Numba JIT | `momentum_based_zigzag` |
+| **Helper VectorBT paresseux** | `_vbt_lazy.py` | 33 | Import lazy | Partagé par les fabriques VectorBT |
 
 ---
 
@@ -30,13 +31,18 @@ def compute_indicator(close, high, low, ...):
     # Calcul sans état, entrée/sortie numpy
     return result
 
-# 2. Wrapper VectorBT (optionnel, pour le pré-scan)
-Indicator = vbt.IndicatorFactory(
-    class_name="...",
-    input_names=[...],
-    output_names=[...]
-).from_apply_func(compute_indicator, ...)
+# 2. Wrapper VectorBT paresseux via _vbt_lazy.py (évite d'importer vectorbt au démarrage live)
+# resolve_indicator_factory(...) importe vectorbt uniquement lors de l'accès explicite à la fabrique
+# et lève ImportError orienté vers requirements-backtest.txt si absent.
 ```
+
+### Chargement paresseux (`_vbt_lazy.py`)
+
+En production live (`requirements-live.txt`), `vectorbt` n'est pas installé afin de contenir l'empreinte mémoire sous le plafond Render Free (`512Mi`). [_vbt_lazy.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/indicators/_vbt_lazy.py) expose `resolve_indicator_factory(module_globals, attr_name, expected_name, factory_kwargs, apply_func, apply_kwargs)` :
+
+- tant que la fabrique VectorBT n'est pas consultée, aucun `import vectorbt` n'est exécuté;
+- au premier accès en backtest/pré-scan, la fabrique `vbt.IndicatorFactory(...).from_apply_func(...)` est construite et mise en cache dans `module_globals`;
+- si `vectorbt` manque, une `ImportError` explicite oriente vers `requirements-backtest.txt`.
 
 ---
 
@@ -95,4 +101,4 @@ Calcul des niveaux de pivot (Pivot, R1, R2, S1, S2) et détection de retest. Imp
 
 **Règle d'or** : Un indicateur est une fonction pure. Pas d'état, pas d'I/O, pas de side effects. Entrée numpy → sortie numpy. Cette pureté garantit la portabilité entre backtest, pré-scan VectorBT et live trading.
 
-*Guidé par documentation/SKILL.md — sections: TL;DR, Architecture, Trade-offs, Golden Rule.*
+*Guidé par documentation/SKILL.md — sections: TL;DR, Problem-First/Architecture, Trade-offs, Golden Rule, Validation ponctuation.*

@@ -2,7 +2,7 @@
 
 **TL;DR**: `SignalExecutor` est le cœur métier du Paper Trader. Il orchestre l'évaluation des signaux stratégiques, le calcul du NAV, l'exécution des entrées/sorties, les Pre-Trade Controls et la protection des micro-positions Trading 212; le tout avec I/O batchée (Redis MGET, SQL ANY, executemany) pour éviter les requêtes N+1.
 
-Vous avez un moteur de Paper Trading qui tourne en boucle toutes les 60 secondes. À chaque cycle, il doit évaluer 16 stratégies sur plusieurs actifs, calculer le NAV, vérifier les positions ouvertes, exécuter des ordres. Sans une gestion rigoureuse des accès I/O, chaque cycle déclenche des centaines de requêtes SQL individuelles — une catastrophe de performance en production.
+Vous avez un moteur de Paper Trading qui tourne en boucle toutes les 60 secondes. À chaque cycle, il doit évaluer les 16 stratégies enregistrées sur plusieurs actifs, calculer le NAV, vérifier les positions ouvertes, exécuter des ordres. Sans une gestion rigoureuse des accès I/O, chaque cycle déclenche des centaines de requêtes SQL individuelles — une catastrophe de performance en production.
 
 `SignalExecutor` a été conçu pour résoudre ce problème en amont.
 
@@ -19,13 +19,13 @@ PaperTradingEngine (engine.py)
     │                      │
     │                      ├── 1. Kill Switch check (Redis)
     │                      ├── 2. Fetch configs + positions + balances (batch SQL)
-    │                      ├── 3. Fetch candles 1m (batch SQL, 5000 rows/ticker)
-    │                      ├── 4. Resample → strategy timeframe
-    │                      ├── 5. Run strategy logic (VectorBT)
-    │                      ├── 6. Evaluate Entry/Exit signals
+    │                      ├── 3. Fetch candles 1m (batch SQL dynamique ANY/unnest)
+    │                      ├── 4. Resample → strategy timeframe (_normalize_resample_rule)
+    │                      ├── 5. Run strategy logic (StrategyRegistry lazy)
+    │                      ├── 6. Evaluate Entry/Exit signals + Execution Guards (MEP/ATR/MHP)
     │                      ├── 7. Pre-Trade Controls validation
-    │                      ├── 8. Execute BUY/SELL (DB + optional T212 routing)
-    │                      └── 9. Log evaluation (paper_evaluations)
+    │                      ├── 8. Execute BUY/SELL (Decimal + optional T212 partial fills)
+    │                      └── 9. Batch flush evaluations (en finally) + status configs
     │
     └── Cycle 60s ──► SignalExecutor.update_portfolio_nav(conn)
                            │
@@ -83,13 +83,14 @@ Dernier prix connu (paper_positions.current_price)
 ### Flux d'un cycle d'évaluation
 
 1. **Kill Switch**: Vérification Redis du statut de suspension avant toute évaluation.
-2. **Batch fetching**: Configurations actives, positions ouvertes, balances et bougies 1m sont chargées en 4 requêtes SQL au lieu de N×M.
-3. **Filtrage**: Élimination des configs sur marchés fermés (`is_market_open()`).
-4. **Warmup check**: Minimum 10 bougies + lookback paramétrique déduit des `indicator_params`.
-5. **Resampling**: Agrégation 1m → timeframe cible (5m, 15m, 30m, 45m, 1h).
-6. **Exécution stratégie**: Appel à `StrategyRegistry.get(name).run_function()` avec `compute_full_metrics=False`.
-7. **Déduplication temporelle**: Skip si le timestamp de la dernière bougie close n'a pas changé (`self._last_eval_timestamps`).
-8. **Évaluation des signaux**: Extraction de `long_entry` / `long_exit` depuis la bougie close.
+2. **Batch fetching**: configurations actives, positions ouvertes, balances et bougies 1m sont chargées en requêtes groupées. `_build_candle_fetch_query()` applique `WHERE ticker = ANY(%s) AND timestamp_minute >= NOW() - make_interval(mins => %s)` si tous les actifs partagent la même fenêtre, ou un CTE `asset_windows` basé sur `unnest(%s::text[], %s::int[])` lorsque les lookbacks diffèrent.
+3. **Filtrage**: élimination des configs sur marchés fermés (`is_market_open()`).
+4. **Warmup check**: minimum 10 bougies + lookback paramétrique déduit des `indicator_params`.
+5. **Resampling**: `_normalize_resample_rule()` convertit les unités (`15m`→`15min`) pour éviter les offsets Pandas dépréciés.
+6. **Exécution stratégie**: appel paresseux via `StrategyRegistry.get(name).run_function()` avec `compute_full_metrics=False`.
+7. **Déduplication temporelle**: skip si le timestamp de la dernière bougie close n'a pas changé (`self._last_eval_timestamps`).
+8. **Garde-fous d'exécution** ([execution_guards.md](./execution_guards.md)): `resolve_max_entry_price()` (repli `static_fallback`, défaut `max_entry_price_buffer_pct=0.30`), `is_entry_blocked_by_atr_gate()` (si `atr_gate_enabled=True`) sur l'entrée, et `is_exit_blocked_by_mhp()` uniquement sur les signaux inverses `long_exit`.
+9. **Précision et flush garanti**: quantités et calculs financiers en `Decimal` (`_round_qty_down`, `_aggregate_asset_qty`), flush systématique de `paper_evaluations` dans un bloc `finally`, et mise à jour différée par lot des statuts de `paper_strategy_configs`.
 
 ### Calcul du capital alloué (Kelly Sizing)
 
@@ -147,7 +148,8 @@ Signal EXIT ou ExitRule triggered
     │   ├── Calcul max_sellable = real_qty - micro_qty
     │   ├── sell_qty = min(paper_qty, max_sellable)
     │   └── Skip si sell_qty ≤ 0
-    ├── T212 Routing (idempotent)
+    ├── T212 Routing (via OrderExecutionService, idempotent, journal paper_order_intents)
+    │   └── Gestion des exécutions partielles (`outcome.status == "PARTIAL"` sans double POST)
     └── Persistance:
         ├── DELETE paper_positions RETURNING id (vérification existence)
         ├── UPDATE paper_portfolio_balance (cash + net_revenue)
@@ -240,4 +242,6 @@ L'INSERT de position utilise `RETURNING id` pour injecter immédiatement le nouv
 
 ## The Golden Rule
 
-> **Règle d'or**: Toute opération I/O dans la boucle d'évaluation doit être batchée. Une seule requête Redis, une seule requête SQL et un seul `executemany` par cycle, quel que soit le nombre de stratégies ou d'actifs.
+> **Règle d'or**: toute opération I/O dans la boucle d'évaluation doit être batchée (Redis `MGET`, SQL `ANY`/`unnest`, `executemany`) et tout buffer d'évaluation doit être flushé en `finally`, quel que soit le nombre de stratégies ou d'actifs.
+
+*Guidé par documentation/SKILL.md — sections: TL;DR, Problem-First, Comparaison, Golden Rule, Validation ponctuation.*

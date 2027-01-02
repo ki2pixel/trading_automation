@@ -54,7 +54,7 @@ Avant de chercher un bug dans FastAPI, vérifiez les en-têtes de la réponse 50
    - Consulter `status.render.com/api/v2/summary.json` pour écarter un incident plateforme.
 3. **Distinguer recyclage Free et OOMKill `512Mi`** :
    - **Recyclage plateforme** : `INFO: Shutting down` propre dans les logs, mémoire sous le plafond, aucun événement `server_failed`.
-   - **OOMKill (`512Mi`)** : événement `server_failed` avec `oomKilled: { memoryLimit: "512Mi" }` et log `==> Instance ... restarted`. Sur `live_paper_trading`, l'import de `StrategyRegistry` (qui charge `vectorbt`/`numba` via les fabriques d'indicateurs) et l'évaluation en séance actions portent l'empreinte de ~130 MiB au repos vers 470–510 MiB; si des OOMKills persistent en séance, passer l'instance sur un plan supérieur ou découpler les imports `vectorbt` des indicateurs utilisés en live.
+   - **OOMKill (`512Mi`)** : événement `server_failed` avec `oomKilled: { memoryLimit: "512Mi" }` et log `==> Instance ... restarted`. Sur `live_paper_trading`, `StrategyRegistry` est désormais paresseux et [_vbt_lazy.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/indicators/_vbt_lazy.py) découple `vectorbt` du démarrage live; seul `numba` (inclus dans `requirements-base.txt`) reste chargé à la matérialisation des stratégies compilées `@njit` (6 indicateurs), ce qui peut encore approcher `512Mi` en séance. Si des OOMKills persistent malgré `PAPER_TRADER_EVAL_WORKERS=1`, passer l'instance sur un plan supérieur.
 4. **Alerter sur `X-Render-Routing`** : si l'outil de monitoring permet l'inspection d'en-têtes HTTP en échec, créer une règle dédiée sur la présence de `X-Render-Routing` afin de router ces incidents directement vers la catégorie infrastructure plutôt que bug applicatif.
 
 ---

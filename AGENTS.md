@@ -39,7 +39,7 @@ Access these via `fast_read_file`, `edit_file`, or `fast_list_directory` using a
 *   **Documentation Context**:
     *   **Trigger**: Questions about 'docs', 'guides', 'guidelines', or 'API reference'.
     *   **Instruction**: Before answering, state: *"I will consult the project's internal documentation."*
-    *   **Priority Pull**: Read `docs/workflow` and root markdown files (e.g., `README.md`).
+    *   **Priority Pull**: Read `docs/` (ex: `docs/live_and_paper_trading/`, `docs/backtester/`) and root markdown files (e.g., `README.md`).
 *   **Coding & Architecture Context**:
     *   **Trigger**: Requests to generate, modify, refactor code, or architectural questions.
     *   **Instruction**: State: *"I will adhere to the project's mandatory architectural and coding standards."*
@@ -77,16 +77,16 @@ Explicitly state your intent during pulls:
 - **PEP 8 & Docstrings**: Respect strict du style PEP 8. Documentez l'objectif, les arguments et retours des fonctions complexes.
 - **Audit & Logging**: Logs structurés (format JSON) requis pour le routage d'ordres (`timestamp_utc`, `order_id`, `symbole`, `quantité`, `prix`, `statut`). Les URLs contenant des identifiants (ex: basic auth Redis Upstash) doivent impérativement masquer les credentials (journaliser uniquement le host/port). Tous les `print()` doivent être remplacés par un logger structuré.
 - **Secrets & Conf**: Secrets masqués via variables d'environnement. Les appels signés Trading 212 dans le Paper Trader doivent s'exécuter conditionnellement (lever `ValueError` contrôlée avec message explicite si les clés sont absentes pour éviter les 401/403).
-- **Failsafe de clés d'API (CRITIQUE)**: Validation stricte des hashes SHA256 des clés Trading 212 (`EXPECTED_T212_LIVE_KEY_HASH`, `EXPECTED_T212_DEMO_KEY_HASH`) lors de l'initialisation pour interdire formellement l'utilisation d'une clé de démo en production ou d'une clé de production en démo/testnet (Fail-Fast au démarrage).
-- **Timeouts Réseau Centralisés**: Timeout explicite obligatoire sur chaque appel HTTP (Trading 212, warm-ups). Constante globale `NETWORK_TIMEOUT_DEFAULT = 10` dans `utils.py`. Maximum standard de 10s.
+- **Failsafe de clés d'API et d'environnement (CRITIQUE)**: Validation stricte des hashes SHA256 des clés Trading 212 (`EXPECTED_T212_LIVE_KEY_HASH`, `EXPECTED_T212_DEMO_KEY_HASH`) et de la cohérence stricte `T212_ENV` / legacy `T212_INGESTOR_ENV` lors de l'initialisation via `Trading212FailsafeError` (sous-classe de `ValueError` jamais avalée par un handler générique) pour interdire tout mélange `demo`/`live` (Fail-Fast au démarrage).
+- **Timeouts Réseau Centralisés**: Timeout explicite obligatoire sur chaque appel HTTP (Trading 212, warm-ups). Constante globale `NETWORK_TIMEOUT_DEFAULT = 10.0` dans `backtest_engine/live/utils.py` (maximum standard de 10s, jusqu'à 30s pour téléchargements lourds).
 
 ### 2.3 Gestion des Erreurs et Robustesse
 - **Exceptions spécifiques**: Interdiction de capturer `Exception` de manière générique et silencieuse (`except Exception: pass`). Interceptez des exceptions typées. Ne laissez pas un `TypeError` ou une faute de programmation/desérialisation être masqué par un `except Exception` de transport réseau (principe Fail-Closed).
 - **Middleware exception**: Captures globales `except Exception as e` tolérées uniquement au niveau du middleware FastAPI ou de l'orchestrateur global.
-- **Isolation des Erreurs par Connecteur**: Lors des mises à jour multi-courtiers (ex: `update_portfolio_nav`), interceptez les exceptions d'API et de parsing (`requests.exceptions.RequestException`, `ValueError`, `KeyError`, `TypeError`) de manière isolée par courtier afin qu'un échec de transport/parsing sur un broker n'annule pas la transaction de l'autre broker ni le recalcul complet de NAV.
+- **Isolation des Erreurs de Connecteur**: Lors de la mise à jour du portefeuille (`update_portfolio_nav`), interceptez les exceptions d'API et de parsing (`requests.exceptions.RequestException`, `ValueError`, `KeyError`, `TypeError`) de façon isolée afin qu'un échec de transport/parsing broker n'interrompe pas le recalcul complet du NAV (architecture mono-broker Trading 212).
 - **Logging de tracebacks**: Utilisez obligatoirement `logger.exception()` pour logger les erreurs système et de transport critiques. Cependant, les déconnexions d'inactivité prévisibles et pertes de connexion réseau transitoires (comme le timeout de Redis Pub/Sub) doivent être loggées de manière modérée sans traceback (`logger.info` ou `logger.warning`) tant que la reconnexion automatique les prend en charge.
-- **Exceptions d'Affaires**: Levez des exceptions métier dédiées (ex: `SignalExecutionError`, `PortfolioUpdateError`).
-- **Masquage en Production**: API en production masquant les détails internes. Utilisation de `safe_error_response(exc, request)` retournant un message standard et un UUID de corrélation unique. Traces verbeuses affichées uniquement si `DEBUG=true` en dev.
+- **Exceptions d'Affaires**: Levez des exceptions métier dédiées (ex: `SignalExecutionError`, `PortfolioUpdateError`, `Trading212FailsafeError`, `KillSwitchStateError`).
+- **Masquage en Production**: API en production masquant les détails internes via `build_safe_error_response(exc, request, error_logger=...)` et `handle_http_or_internal_exception(request, exc, error_logger=...)` (`backtest_engine/live/utils.py`), retournant un message standard + UUID de corrélation unique (et `503` + `Retry-After: 5` sur panne DB transitoire). Traces verbeuses affichées uniquement si `DEBUG=true` en dev.
 
 ### 2.4 Base de Données et Persistance
 - **Séparation Sync/Async**:
@@ -105,19 +105,20 @@ Explicitly state your intent during pulls:
 - **Queue Pipelining**: Stockage disque (`JournalFileStorage`) interdit pour Optuna en raison de la RAM/IO. Utilisez `ProcessPoolExecutor` avec Queue Pipelining en RAM.
 - **Bypass CPU**: Implémentez un bypass du pré-scan VectorBT pour les calculs lourds (ex: HMM).
 - **Vectorisation**: Boucles natives (`iterrows`, `for`) interdites sur les DataFrames de backtest.
-- **Shared Memory**: Partage de grilles NumPy via `shm_allocators.py` et `SharedIndicatorVolume` (POSIX Shared Memory, Zero-Copy). Passage exclusif de métadonnées (nom, shape, dtype) aux workers.
+- **Shared Memory**: Partage de grilles NumPy via `SharedIndicatorVolume` (`shared_memory.py`), orchestré par `shm_allocators.py` (POSIX Shared Memory, Zero-Copy). Passage exclusif de métadonnées (nom, shape, dtype) aux workers.
 - **Mémoire & Robustesse**: Libération explicite des gros objets et verrous. Gestion proactive des `NaN`/`inf` et correction systématique des `SettingWithCopyWarning`.
 
 ### 2.7 Architecture, Structure et Frameworks
 - **Dualité de Traitement**: Séparation stricte. Backtest vectorisé (Pandas, Vectorbt) vs Exécution Live événementielle (Event-Driven / async).
 - **Separation of Concerns (SoC)**: Logique de calcul isolée des connecteurs API, BDD et I/O.
-- **Normalisation Canonique des Tickers (CRITIQUE)**: Les symboles d'actifs doivent obligatoirement être convertis en minuscules (`ticker.lower()`) de manière canonique sur tous les modules (warm-up MarketFlow, requêtes SQL `live_candles_1m`/`live_prices`, clés Redis `price:{symbol}`, exécuteur de signaux) pour prévenir les divergences sensible-à-la-casse (ex: `ZEAL.CO` vs `zeal.co`).
+- **Normalisation Canonique des Tickers & Schéma v7 (CRITIQUE)**: Les symboles d'actifs doivent obligatoirement être convertis en minuscules (`ticker.lower()`) sur tous les modules (warm-up MarketFlow en `ON CONFLICT DO NOTHING` sans écrasement live, requêtes SQL `live_candles_1m`/`live_prices`, clés Redis `price:{symbol}`, exécuteur de signaux). Les colonnes temporelles live/paper sont en `TIMESTAMPTZ` avec index uniques canoniques sur `LOWER(asset)` (collision fail-closed en migration v7).
 - **Validation WFA**: Optimisation hyperparamétrique soumise à une validation Walk-Forward Analysis (WFA), PBO et DSR (CSCV) sur les actifs de référence **NVO**, **NVS**, et **AMS.MC** avant production.
 - **Interfaces & Reporting**: API avec FastAPI/Uvicorn. Visualisations Plotly ou Lightweight Charts.
+- **Imports Live Paresseux**: Ne jamais importer `vectorbt` au démarrage live (`StrategyRegistry` lazy + `backtest_engine/indicators/_vbt_lazy.py`) afin de rester sous le plafond mémoire Render Free (`512Mi`).
 - **Dépendances segmentées**: 
-  - `requirements-base.txt` : Socle commun (Pandas, Numpy, loguru).
-  - `requirements-backtest.txt` : Simulation & Optimisation (Optuna, VectorBT, Numba).
-  - `requirements-live.txt` : FastAPI, asyncpg, psycopg2, Redis.
+  - `requirements-base.txt` : Socle commun (`pandas`, `numpy`, `numba`, `pyarrow`, `fastparquet`, `requests`, `python-dotenv`, `psutil`).
+  - `requirements-backtest.txt` : `-r requirements-base.txt` + simulation/optimisation/tests (`optuna`, `vectorbt`, `plotly`, `scipy`, `statsmodels`, `pytest`, `httpx`).
+  - `requirements-live.txt` : `-r requirements-base.txt` + exécution temps réel (`fastapi`, `uvicorn[standard]`, `psycopg2-binary`, `asyncpg`, `redis`, `tenacity`, `sqlcipher3`).
 - **Environnement virtuel local (`.venv/`)**: Exécuter Python, `pytest` et les CLI via `.venv/bin/python` (CPython 3.11.14 via `uv`, aligné sur `Dockerfile` ; activé automatiquement par `start_backtest_engine.sh`). Éviter `/usr/bin/python3` et `/usr/bin/python3.11` (résidu 22.04). Pour les tests locaux, isoler via `DATABASE_URL="" REDIS_URL="" REDIS_URL_2="" SQLITE_ENCRYPTION_KEY=""` et `--ignore=tests/test_db_setup.py`.
 - **Patron BaseStrategyRunner**: Toute stratégie doit dériver de la classe abstraite `BaseStrategyRunner` (`strategy_base.py`) gérant la normalisation, la reconstruction de l'état, les surcharges et la boucle principale.
 - **Cycle de vie des exécuteurs**: Ingestion -> Calcul Signaux -> Validation Pre-Trade -> Routage d'ordres -> Persistance/Réconciliation.
@@ -125,12 +126,12 @@ Explicitly state your intent during pulls:
 ### 2.8 Résilience Réseau et API (Live Execution)
 - **Rate Limiting**: Backoff exponentiel obligatoire face aux limitations des brokers.
 - **WebSocket**: Heartbeats (ping/pong) et reconnexion automatique/silencieuse requis.
-- **Idempotence**: Vérification systématique d'exécution via un `client_order_id` / `orderLinkId` unique (UUID v4 de 36 caractères) après un timeout d'ordre ou échec réseau. Toute tentative de rejeu doit être précédée d'une interrogation de statut d'ordre (`_recover_order_state()`) auprès du broker.
-- **Redis Pub/Sub (Stabilisation)**: Les écoutes asynchrones Pub/Sub (ex: KillSwitchListener sur le canal URGENCY) doivent configurer un TCP keepalive au niveau OS socket (`socket_keepalive=True`) et un intervalle régulier de health check Redis (`health_check_interval=30`) pour contrer les déconnexions silencieuses du réseau.
+- **Idempotence & Réconciliation (Trading 212)**: L'API Trading 212 ne fournit pas de champ `clientOrderId`. Utiliser impérativement un verrou Redis par `(env, compte, ticker)` (TTL 120s), le journal durable write-ahead `paper_order_intents` (`order_execution.py`) et la réconciliation via ordres pendants + `/history/orders` (fills partiels réconciliés sans double `POST`). Aucun rejeu aveugle sur résultat inconnu.
+- **Sécurité de Session & Kill Switch Fail-Closed**: Jetons de session HMAC v2 à `jti` obligatoire (`username:expires:jti:sig`) avec révocation atomique Redis `session_revoked:{jti}` fail-closed. Les écoutes asynchrones Pub/Sub (`KillSwitchListener` sur `<namespace>:kill_switch:urgency`) configurent `socket_keepalive=True` et `health_check_interval=30`, lèvent `KillSwitchStateError` si Redis requis est indisponible et dédupliquent `SUSPEND` par `event_id`.
 
 ### 2.9 Risk & Money Management (Garde-fous)
-- **Pre-Trade Checks**: Vérification synchrone obligatoire des limites volumétriques/notionnelles, de l'exposition max et des conflits d'ordres avant routage.
-- **Contrainte de Devise Unique (Trading 212)**: Afin de respecter la devise unique du compte Trading 212 (ex: Euro) et d'éviter les rejets de transaction, tous les actifs doivent être mappés vers des instruments libellés dans cette devise (ex: passage de Novartis CHF `NOVNs_EQ` à Novartis EUR `NOTd1_EQ` sur Xetra dans `map_tickers.py` et les fichiers de mapping).
+- **Pre-Trade Checks & Execution Guards**: Vérification synchrone obligatoire des limites volumétriques/notionnelles, de l'exposition max et des conflits d'ordres avant routage. Cache MEP (`execution_guards.py`) protégé par `RLock` sans jamais mémoriser `None`, et normalisation UTC via `tz_localize`/`tz_convert` (jamais `.replace(tzinfo=...)`).
+- **Contrainte de Devise Unique (Trading 212)**: Afin de respecter la devise unique du compte Trading 212 (ex: Euro) et d'éviter les rejets de transaction, tous les actifs doivent être mappés vers des instruments libellés dans cette devise (ex: Novartis EUR `NOTd1_EQ` sur Xetra dans `TICKER_MAPPING` de `backtest_engine/live/utils.py` et `backtest_engine/live/trading212/resolver.py`).
 - **Circuit Breakers**: Arrêt global automatique ("Close-Only") en cas de Max Drawdown journalier atteint ou anomalie de requêtes/sec.
 
 ---

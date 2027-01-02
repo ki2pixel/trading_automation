@@ -1,0 +1,53 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "output": {
+    "filePath": "audit_bundles/00_index_architecture_rules.xml",
+    "style": "xml",
+    "filePathStyle": "target-relative",
+    "parsableStyle": false,
+    "fileSummary": true,
+    "directoryStructure": true,
+    "includeFullDirectoryStructure": true,
+    "showLineNumbers": true,
+    "removeComments": false,
+    "removeEmptyLines": false,
+    "compress": false,
+    "topFilesLength": 15,
+    "tokenBudget": 120000,
+    "instructionFilePath": "configs/repomix/instructions/base_audit.md",
+    "git": {
+      "sortByChanges": true,
+      "includeDiffs": false,
+      "includeLogs": true,
+      "includeLogsCount": 30
+    }
+  },
+  "include": [
+    "README.md",
+    "AGENTS.md",
+    "docs/backtester/architecture.md",
+    "Dockerfile",
+    ".dockerignore",
+    ".env.template",
+    ".gitignore",
+    "requirements-base.txt",
+    "requirements-backtest.txt",
+    "requirements-live.txt",
+    "start_backtest_engine.sh",
+    ".github/**",
+    "configs/*.json",
+    "configs/strategies/**"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": []
+  },
+  "security": {
+    "enableSecurityCheck": true
+  },
+  "tokenCount": {
+    "encoding": "o200k_base"
+  }
+}

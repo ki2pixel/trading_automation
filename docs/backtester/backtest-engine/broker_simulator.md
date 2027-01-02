@@ -100,7 +100,15 @@ Calcule les objectifs de stop-loss et de take-profit en intégrant dynamiquement
     4. Calcule le PnL net : `PnL net = PnL brut - commissions d'entrée - commissions de sortie`.
     5. Déclenche la sortie si `PnL net >= TP net` ou si `PnL net <= SL net`.
 
-### 7. SafetyStopExitRule (Stop de protection multi-mode)
+### 7. TrailingStopExitRule (Stop suiveur sur high-water mark)
+Suit le plus haut niveau de profit brut atteint (`high_water_mark`, en pourcentage) et liquide la position lorsque le repli depuis ce pic atteint `trail_loss_pct` (voir [broker.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/broker.py#L310)).
+*   **Logique interne** :
+    1. Calcule `current_profit_pct = (close - avg_price) / avg_price * side_mult * 100.0` (frais ignorés pour la rapidité).
+    2. Arme `high_water_mark` dès que `current_profit_pct >= trail_profit_pct`, puis le relève à chaque nouveau pic.
+    3. Déclenche une fermeture totale dès que `high_water_mark - current_profit_pct >= trail_loss_pct`.
+    4. Réinitialise `high_water_mark` lorsque la position redevient `flat` ou via `reset()`.
+
+### 8. SafetyStopExitRule (Stop de protection multi-mode)
 Un coupe-circuit avancé configuré selon plusieurs modes de surveillance : perte nette en devise, perte nette en pourcentage, ou durée maximale de rétention en nombre de barres.
 *   **Logique interne** :
     *   **Mode "Net loss only"** : Déclenche la sortie si la perte nette calculée (frais inclus) dépasse le seuil fixé en devise (`max_loss_cash`) ou en pourcentage (`max_loss_pct`).
@@ -149,6 +157,7 @@ $$\text{Commission} = \text{Frais Fixes} + \text{Glissement (Slippage)} + \max(\
 | `LadderExitRule` | Partielle | Pourcentage statique | Prise de profit par paliers fixes |
 | `SequentialLadderExitRule` | Mixte (Partielle/Totale) | Séquentiel (Automate) | Trailing Stop dynamique (`3commas_bot`) |
 | `NetBracketExitRule` | Totale | PnL net (frais inclus) | Prise de profit et stop de protection précis |
+| `TrailingStopExitRule` | Totale | High-water mark (%) | Protection dynamique des gains latents |
 | `SafetyStopExitRule` | Totale | Multi-critères | Protection ultime du capital (Time & Cash) |
 
 ---
@@ -158,3 +167,5 @@ $$\text{Commission} = \text{Frais Fixes} + \text{Glissement (Slippage)} + \max(\
 **La Règle d'Or : Le simulateur de broker doit toujours être configuré de manière plus conservatrice que le courtier réel.**
 
 N'optimisez jamais une stratégie avec des frais à zéro ou sans slippage. En simulant systématiquement des commissions légèrement supérieures et en appliquant l'exécution sur la bougie suivante (`execute_on_next_bar=True`), vous vous assurez que les performances validées en backtest résisteront à la friction réelle du trading live.
+
+*Guidé par documentation/SKILL.md — sections: TL;DR, Problem-First, Comparaison, Trade-offs, Golden Rule, Validation ponctuation.*

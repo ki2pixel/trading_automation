@@ -44,10 +44,17 @@ Configurez les variables suivantes dans l'onglet **Environment** de vos services
 
 ### Moteur de Paper Trading (`run_paper_trader.py`)
 - `PAPER_TRADER_POLLING_INTERVAL`: `60` (fréquence de boucle du moteur en secondes).
-- `PORT`: `8081` (port d'écoute par défaut).
-- `PAPER_TRADER_PASSWORD`: Le mot de passe utilisateur requis pour se connecter à l'interface d'administration.
-- `HMAC_SECRET`: Le secret de signature des jetons HMAC (déclarez une clé hexadécimale forte d'au moins 32 octets).
+- `PAPER_TRADER_EVAL_WORKERS`: `1` (valeur par défaut dans [Dockerfile](file:///home/kidpixel/trading_automation_v2/Dockerfile) pour contenir l'empreinte RAM).
+- `PORT`: `8081` (ou `8080` par défaut dans [Dockerfile](file:///home/kidpixel/trading_automation_v2/Dockerfile)).
+- `PAPER_TRADER_PASSWORD`: mot de passe utilisateur requis pour l'interface d'administration.
+- `HMAC_SECRET`: secret de signature des jetons de session HMAC v2 à `jti` obligatoire (clé hexadécimale forte d'au moins 32 octets).
+- `SSE_MAX_CONNECTIONS`: plafond de connexions SSE simultanées sur `/api/logs/stream` (défaut `5`; retourne HTTP `429` au-delà).
+- `KILL_SWITCH_NAMESPACE`: surcharge optionnelle du namespace Redis du Kill Switch (défaut `paper_trader:paper`).
 - `T212_PAPER_ROUTING_ENABLED`: `true` ou `false` (activer le routage réel des ordres sur le compte de démonstration Trading 212).
+- `T212_PRICE_CACHE_PATH`: chemin du cache JSON de prix (`/app/cache/t212_prices.json` dans Docker).
+- Variables mémoire glibc (définies dans [Dockerfile](file:///home/kidpixel/trading_automation_v2/Dockerfile)) : `MALLOC_ARENA_MAX=2` et `MALLOC_MMAP_THRESHOLD_=131072`.
+
+*Note fail-closed Redis* : dès que `REDIS_URL` est configuré, l'indisponibilité de Redis bloque la validation des révocations de session (`session_revoked:{jti}`) et l'autorisation de trading sous Kill Switch distribué.
 
 ### Identifiants API Trading 212
 - `T212_API_KEY_ID`: Votre identifiant de clé d'API Trading 212.
@@ -98,19 +105,21 @@ Ce basculement transparent évite l'interruption de la boucle de Paper Trading e
 ## 5. Gestion des Dépendances et Images Docker
 
 Pour optimiser les ressources lors du déploiement en production et réduire la taille de l'image Docker finale, le fichier global unique des dépendances a été partitionné en trois profils distincts :
-*   **[requirements-base.txt](file:///home/kidpixel/trading_automation_v2/requirements-base.txt)** : Contient les paquets d'infrastructure et d'accès aux données partagés (Pandas, Numpy, Ruff, Pydantic v2).
-*   **[requirements-backtest.txt](file:///home/kidpixel/trading_automation_v2/requirements-backtest.txt)** : Regroupe les bibliothèques lourdes requises pour la simulation locale et l'optimisation (Optuna, Scikit-learn, Scipy, Matplotlib, VectorBT).
-*   **[requirements-live.txt](file:///home/kidpixel/trading_automation_v2/requirements-live.txt)** : Cible exclusivement l'exécution en temps réel (FastAPI, Uvicorn, asyncpg, Redis).
+*   **[requirements-base.txt](file:///home/kidpixel/trading_automation_v2/requirements-base.txt)** : socle partagé (Pandas, NumPy, Numba, PyArrow, fastparquet, requests, python-dotenv, psutil).
+*   **[requirements-backtest.txt](file:///home/kidpixel/trading_automation_v2/requirements-backtest.txt)** : inclut `-r requirements-base.txt` plus les bibliothèques d'analyse et d'optimisation hors-ligne (Optuna, VectorBT, Plotly, SciPy, Statsmodels, pytest, pytest-asyncio, pytest-cov, httpx).
+*   **[requirements-live.txt](file:///home/kidpixel/trading_automation_v2/requirements-live.txt)** : inclut `-r requirements-base.txt` plus l'exécution temps réel (FastAPI, Uvicorn, psycopg2-binary, asyncpg, Redis, tenacity, sqlcipher3).
 
 ### Choix de déploiement Render
-Lors du déploiement sur Render, configurez le script d'installation (`Build Command`) pour installer uniquement les dépendances nécessaires au moteur d'exécution en direct, ce qui réduit de plus de 60% la taille de l'environnement virtuel installé :
+Comme `requirements-live.txt` inclut déjà `-r requirements-base.txt`, le `Build Command` (et le [Dockerfile](file:///home/kidpixel/trading_automation_v2/Dockerfile)) n'installe que les dépendances temps réel nécessaires, sans charger Optuna ni VectorBT :
 ```bash
-pip install -r requirements-base.txt -r requirements-live.txt
+pip install -r requirements-live.txt
 ```
-Cette isolation évite de charger les paquets de calcul scientifique (VectorBT, Optuna) inutilisés en production, accélérant le temps de démarrage et de déploiement de l'instance.
+En production Docker, l'application s'exécute sous l'utilisateur non-root `appuser` (UID `10001`).
 
 ---
 
 ## 6. Monitoring UptimeRobot & Disponibilité Render
 
 Consultez le [Runbook d'Observabilité et Disponibilité : Render & UptimeRobot](./render_monitoring_runbook.md) pour la configuration des sondes Keyword (`GET /health`), les limites du quota 750 h/mois sur Render Free et la procédure d'investigation des erreurs `X-Render-Routing: hibernate-wake-error`.
+
+*Guidé par documentation/SKILL.md — sections: TL;DR, Problem-First, Comparaison/Architecture, Validation ponctuation.*

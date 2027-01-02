@@ -68,8 +68,9 @@ Ce processus indépendant est chargé de collecter la donnée brute. Il tourne e
 ### 2. Évaluation et décision (`run_paper_trader.py`)
 Le moteur principal (`PaperTradingEngine`) exécute un cycle périodique (boucle synchrone toutes les 60 secondes):
 - **Calcul du NAV**: Il calcule la valeur liquidative totale du portefeuille en sommant le solde disponible (cash) et la valorisation des positions ouvertes (basée sur les prix du cache Redis, avec repli sur Postgres).
-- **Consolidation temporelle**: Il extrait les 10 000 dernières bougies 1m de la base de données PostgreSQL, les rééchantillonne à la granularité cible de la stratégie (ex: 15m, 30m, 45m) et exécute la logique de détection de signaux.
-- **Vérification des sorties**: En parallèle des signaux bruts générés par les indicateurs, le moteur instancie à chaque cycle un simulateur de courtier (`BrokerSimulator`) pour évaluer les règles de sortie avancées (Stop Loss, Take Profit, Trailing Stops, Safety Stops).
+- **Consolidation temporelle**: `SignalExecutor._build_candle_fetch_query()` charge en une requête SQL groupée la fenêtre dynamique de bougies 1m propre à chaque actif (`NOW() - make_interval(mins => ...)`, via `ANY(%s)` ou CTE `unnest` si les fenêtres diffèrent), les rééchantillonne au timeframe cible et exécute la logique de détection de signaux.
+- **Vérification des sorties**: en parallèle des signaux bruts des indicateurs, le moteur maintient un cache `_broker_simulators` d'instances `BrokerSimulator` pour évaluer les règles de sortie avancées (brackets nets, trailing stops, safety stops).
+- **Warm-up MarketFlow sans écrasement** : [marketflow_warmup.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/live/paper_trading/marketflow_warmup.py) normalise les tickers en minuscules, vérifie la finitude, la positivité et la cohérence OHLC (`low <= min(open, close) <= max(open, close) <= high`) en `Decimal`, et insère via `ON CONFLICT (ticker, timestamp_minute) DO NOTHING` afin de ne jamais écraser les bougies live.
 
 ---
 
@@ -149,7 +150,8 @@ Pour garantir la robustesse et la testabilité du moteur, la logique d'exécutio
 La base de données PostgreSQL subit des accès concurrents importants de la part des API FastAPI et des workers synchrones :
 *   **Accès API Asynchrone** : Les points d'accès FastAPI dans [api.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/live/paper_trading/api.py) exploitent un pool de connexions asynchrones via `asyncpg`. Le client récupère les connexions via `get_async_pool()` dans [connection.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/live/connection.py), évitant tout blocage I/O.
 *   **Workers Synchrones** : Les tâches de fond (backtest, ingestion) conservent le pilote `psycopg2` via `get_sync_connection()`.
-*   **Résolution du pattern N+1** : La fonction de mise à jour du NAV (`_update_portfolio_nav`) a été optimisée; elle n'interroge plus la base de données pour chaque position individuellement. Elle effectue désormais une requête SQL groupée (`SELECT ... WHERE ticker IN (...)`) puis met à jour les lignes par lot, réduisant le temps d'exécution par un facteur de 5.
+*   **Résolution du pattern N+1** : la mise à jour du NAV (`update_portfolio_nav`) n'interroge plus la base de données position par position; elle utilise des requêtes groupées (`ticker = ANY(%s)`) et `executemany`, et s'exécute avec verrouillage `SELECT ... FOR UPDATE` sur le solde.
+*   **Schéma PostgreSQL versionné (`db_setup.py`, v1→v7)** : la migration v6 crée le journal durable write-ahead `paper_order_intents` pour la réconciliation des ordres routés; la migration v7 (`SCHEMA_VERSION_ASSET_NORMALIZATION`) impose `TIMESTAMP WITH TIME ZONE` (y compris `paper_portfolio_balance.last_updated`), normalise les actifs en minuscules, échoue fail-closed (`RuntimeError` + rollback) en cas de collision insensible à la casse, et crée les index uniques canoniques `uq_paper_positions_lower_asset_strategy_tf` et `uq_paper_strategy_configs_lower_asset_strategy_tf`.
 
 ### 3. Sécurisation Critique de l'Interface
 L'API exposée est renforcée contre les menaces d'intrusion web :
@@ -157,7 +159,8 @@ L'API exposée est renforcée contre les menaces d'intrusion web :
 *   **Durcissement du Type de Contenu (Content-Type Enforcement)** : Pour bloquer les contournements CSRF via des objets Blob, FormData ou text/plain, l'API exige strictement un en-tête `Content-Type: application/json` pour toute requête modificative.
 *   **Limiteur de Débit Redis (Rate Limiter)** : Un middleware implémente l'algorithme Token Bucket stocké dans Redis pour contrer les attaques DoS et limiter le spam des points d'accès critiques.
 *   **Headers CORS et CSP Stricts** : Le middleware CORS restreint explicitement les requêtes aux domaines autorisés. Les en-têtes de sécurité bloquent le détournement d'iframe (`X-Frame-Options: DENY`), le reniflage de type MIME (`X-Content-Type-Options: nosniff`), et forcent l'utilisation de canaux chiffrés (HSTS). La politique de sécurité du contenu (CSP) a été ajustée pour permettre le chargement de Lightweight Charts en mode local hors-ligne.
-*   **Signature de Token HMAC** : Les clés de signature des jetons de session ne reposent plus sur le mot de passe utilisateur. Au démarrage du serveur, un secret HMAC robuste et éphémère de 32 octets est généré via `secrets.token_hex(32)`.
+*   **Sessions HMAC v2 à `jti` obligatoire et révocation Redis** : les jetons de session adoptent le format `username:expires:jti:sig` (`SESSION_TTL_SECONDS = 12h`, `SESSION_REFRESH_WINDOW = 4h`). Les anciens jetons sans `jti` sont rejetés. Lors d'un rafraîchissement ou d'une déconnexion, l'ancien `jti` est révoqué atomiquement dans Redis (`session_revoked:{jti}` avec `nx=True, ex=ttl`); si Redis est configuré mais indisponible, `_is_session_revoked()` échoue fail-closed.
+*   **Observabilité temps réel bornée** : `/api/status/heartbeat` calcule ses seuils dynamiquement à partir de `T212_POLLING_INTERVAL` (`1.5×` frais / `3.0×` stale, soit `90 s` / `180 s` par défaut), et `/api/logs/stream` limite le nombre de connexions SSE simultanées via `SSE_MAX_CONNECTIONS` (défaut `5`, HTTP `429` avec `Retry-After: 5`).
 *   **Validation Pydantic** : Les paramètres des stratégies reçus par l'API (`indicator_params`) sont validés à l'entrée par un modèle Pydantic strict (`IndicatorParamsModel`), bloquant les injections de clés ou les types invalides.
 
 ### 4. Robustesse et Traçabilité des Erreurs
@@ -207,6 +210,12 @@ if micro_position_missing:
 
 Le moteur de Paper Trading a fait l'objet d'audits de sécurité systématiques documentés:
 
-- **Audits historiques** — documents archivés dans `docs/audit/old/` conservés à titre de traçabilité.
-- **[Guide de Déploiement](deployment_guide.md)** — Procédure Render, variables d'environnement, configuration Trading 212.
+- **Audits historiques** : documents archivés dans `docs/audit/old/` conservés à titre de traçabilité.
+- **[Guide de Déploiement](deployment_guide.md)** : procédure Render, variables d'environnement, configuration Trading 212.
+- **[SignalExecutor](signal_executor.md)** : cycle d'évaluation, garde-fous, batching I/O et exécution partielle.
+- **[Execution Guards](execution_guards.md)** : MEP, ATR Gate et MHP.
+- **[Kill Switch](kill_switch.md)** : coupe-circuit distribué Redis Pub/Sub fail-closed.
+- **[Runbook Monitoring Render](render_monitoring_runbook.md)** : sondes UptimeRobot Keyword et diagnostic `hibernate-wake-error`.
+
+*Guidé par documentation/SKILL.md — sections: TL;DR, Problem-First, Comparaison, Trade-offs, Golden Rule, Validation ponctuation.*
 

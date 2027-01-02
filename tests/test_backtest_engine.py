@@ -1970,6 +1970,98 @@ class BacktestReportsDirTests(unittest.TestCase):
                 if "BACKTEST_REPORTS_DIR" in os.environ:
                     del os.environ["BACKTEST_REPORTS_DIR"]
 
+    def test_parse_dotenv_valid_entries(self) -> None:
+        # Given: a repo directory containing a .env with comments, empty lines, and quoted values
+        from tempfile import TemporaryDirectory
+        from backtest_engine.paths import _parse_dotenv
+
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".env").write_text(
+                "\n# comment\nINVALID_LINE\n=empty_key\nBACKTEST_REPORTS_DIR=\"/tmp/r\"\nPLAIN=val\n",
+                encoding="utf-8",
+            )
+            # When: parsing .env
+            parsed = _parse_dotenv(repo)
+            # Then: only valid key=value pairs are returned with surrounding quotes stripped
+            self.assertEqual(parsed, {"BACKTEST_REPORTS_DIR": "/tmp/r", "PLAIN": "val"})
+
+    def test_parse_dotenv_missing_file_returns_empty(self) -> None:
+        # Given: a repo directory with no .env file
+        from tempfile import TemporaryDirectory
+        from backtest_engine.paths import _parse_dotenv
+
+        with TemporaryDirectory() as tmp:
+            # When: parsing .env
+            parsed = _parse_dotenv(Path(tmp))
+            # Then: an empty dict is returned without error
+            self.assertEqual(parsed, {})
+
+    def test_parse_dotenv_oserror_logs_warning_and_returns_empty(self) -> None:
+        # Given: an existing .env file whose open() raises OSError
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from backtest_engine.paths import _parse_dotenv
+
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".env").write_text("KEY=value\n", encoding="utf-8")
+            with patch("builtins.open", side_effect=OSError("permission denied")):
+                with self.assertLogs("backtest_engine.paths", level="WARNING") as cm:
+                    # When: parsing .env
+                    parsed = _parse_dotenv(repo)
+            # Then: empty dict is returned and a warning containing the error is logged
+            self.assertEqual(parsed, {})
+            self.assertTrue(any("permission denied" in msg for msg in cm.output))
+
+    def test_parse_dotenv_unicode_error_logs_warning_and_returns_empty(self) -> None:
+        # Given: a .env file containing invalid UTF-8 bytes
+        from tempfile import TemporaryDirectory
+        from backtest_engine.paths import _parse_dotenv
+
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".env").write_bytes(b"\xff\xfeKEY=value\n")
+            with self.assertLogs("backtest_engine.paths", level="WARNING") as cm:
+                # When: parsing .env
+                parsed = _parse_dotenv(repo)
+            # Then: empty dict is returned and a warning is logged
+            self.assertEqual(parsed, {})
+            self.assertTrue(any("Unable to read .env" in msg for msg in cm.output))
+
+    def test_parse_dotenv_unexpected_error_propagates(self) -> None:
+        # Given: open() raises an unexpected programming error (TypeError)
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from backtest_engine.paths import _parse_dotenv
+
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".env").write_text("KEY=value\n", encoding="utf-8")
+            with patch("builtins.open", side_effect=TypeError("unexpected bug")):
+                # When / Then: TypeError is NOT swallowed (fail-closed)
+                with self.assertRaisesRegex(TypeError, "unexpected bug"):
+                    _parse_dotenv(repo)
+
+    def test_get_reports_dir_uses_dotenv_fallback(self) -> None:
+        # Given: BACKTEST_REPORTS_DIR unset in OS env but defined in .env
+        import os
+        from tempfile import TemporaryDirectory
+        from backtest_engine.paths import get_reports_dir
+
+        orig = os.environ.pop("BACKTEST_REPORTS_DIR", None)
+        try:
+            with TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                (repo / ".env").write_text("BACKTEST_REPORTS_DIR=/tmp/dotenv_reports\n", encoding="utf-8")
+                # When: resolving reports dir
+                resolved = get_reports_dir(repo)
+                # Then: value from .env is resolved
+                self.assertEqual(resolved, Path("/tmp/dotenv_reports"))
+        finally:
+            if orig is not None:
+                os.environ["BACKTEST_REPORTS_DIR"] = orig
+
     def test_resolve_repo_path_external_reports(self) -> None:
         import os
         from backtest_engine.web import resolve_repo_path

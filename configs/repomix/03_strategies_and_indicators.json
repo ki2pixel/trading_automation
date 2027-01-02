@@ -1,0 +1,51 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "output": {
+    "filePath": "audit_bundles/03_strategies_and_indicators.xml",
+    "style": "xml",
+    "filePathStyle": "target-relative",
+    "parsableStyle": false,
+    "fileSummary": true,
+    "directoryStructure": true,
+    "includeFullDirectoryStructure": true,
+    "showLineNumbers": true,
+    "removeComments": false,
+    "removeEmptyLines": false,
+    "compress": false,
+    "topFilesLength": 20,
+    "tokenBudget": 300000,
+    "instructionFilePath": "configs/repomix/instructions/base_audit.md",
+    "patterns": [
+      { "pattern": "backtest_engine/broker.py", "compress": true },
+      { "pattern": "backtest_engine/simulation_kernel.py", "compress": true },
+      { "pattern": "backtest_engine/strategy_registry.py", "compress": true },
+      { "pattern": "backtest_engine/data.py", "compress": true }
+    ],
+    "git": {
+      "sortByChanges": true,
+      "includeDiffs": false,
+      "includeLogs": false
+    }
+  },
+  "include": [
+    "backtest_engine/strategies/**",
+    "backtest_engine/indicators/**",
+    "pine_scripts_convert_to_python/**",
+    "backtest_engine/broker.py",
+    "backtest_engine/simulation_kernel.py",
+    "backtest_engine/strategy_registry.py",
+    "backtest_engine/data.py"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": []
+  },
+  "security": {
+    "enableSecurityCheck": true
+  },
+  "tokenCount": {
+    "encoding": "o200k_base"
+  }
+}

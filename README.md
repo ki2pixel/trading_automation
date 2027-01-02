@@ -168,19 +168,22 @@ Toutes les informations pratiques sont regroupées dans la documentation :
 Le moteur de **Paper Trading** et les modules d'**Ingestion Live** constituent l'infrastructure temps réel pour exécuter vos algorithmes sur des comptes de démonstration Trading 212. Ce système découple la collecte asynchrone des prix (via Redis et PostgreSQL) de l'évaluation synchrone des signaux de trading et de la gestion de portefeuille (calcul NAV, règles de sorties avancées).
 
 Toutes les informations sur le fonctionnement et le déploiement du moteur de paper trading sont disponibles dans la documentation :
-- 📈 **[Architecture temps réel](./docs/live_and_paper_trading/README.md)** : Fonctionnement bi-broker, fallbacks de prix, Kelly sizing et BrokerSimulator live.
-- 🚀 **[Guide de déploiement](./docs/live_and_paper_trading/deployment_guide.md)** : Procédure pas-à-pas pour Render (localisation à Francfort, association Siebly SDK) et configuration des variables d'environnement.
+- 📈 **[Architecture temps réel](./docs/live_and_paper_trading/README.md)** : fonctionnement mono-broker Trading 212, fallbacks de prix, Kelly sizing, garde-fous d'exécution et BrokerSimulator live.
+- 🚀 **[Guide de déploiement](./docs/live_and_paper_trading/deployment_guide.md)** : procédure pas-à-pas pour Render, variables d'environnement et résilience Redis/PostgreSQL.
+- 🛡️ **[Execution Guards](./docs/live_and_paper_trading/execution_guards.md)** : MEP, ATR Gate et MHP.
+- ⛔ **[Kill Switch](./docs/live_and_paper_trading/kill_switch.md)** : coupe-circuit distribué Redis Pub/Sub fail-closed.
+- 📡 **[Runbook Monitoring Render](./docs/live_and_paper_trading/render_monitoring_runbook.md)** : sondes UptimeRobot Keyword et diagnostic `hibernate-wake-error`.
 
 ---
 
 ## Dépendances du projet
 
 Les dépendances Python du projet sont partitionnées pour optimiser les environnements et builds Docker :
-- `requirements-base.txt` : Dépendances partagées (Pandas, NumPy, PyArrow, fastparquet).
-- `requirements-backtest.txt` : Outils d'analyse, d'optimisation hors-ligne (Optuna, VectorBT, pytest, etc.).
-- `requirements-live.txt` : Serveur FastAPI, connecteurs Redis/PostgreSQL (asyncpg, psycopg2-binary, redis).
+- `requirements-base.txt` : socle partagé (Pandas, NumPy, Numba, PyArrow, fastparquet, requests, python-dotenv, psutil).
+- `requirements-backtest.txt` : inclut `-r requirements-base.txt` plus les outils d'analyse et d'optimisation hors-ligne (Optuna, VectorBT, Plotly, SciPy, Statsmodels, pytest, httpx).
+- `requirements-live.txt` : inclut `-r requirements-base.txt` plus le serveur FastAPI/Uvicorn, les connecteurs Redis/PostgreSQL (`asyncpg`, `psycopg2-binary`, `redis`), `tenacity` et `sqlcipher3`.
 
-L'image Docker de production utilise exclusivement `requirements-live.txt` pour un build de production minimal.
+L'image Docker de production ([Dockerfile](./Dockerfile)) installe `-r requirements-live.txt` (qui tire automatiquement `requirements-base.txt`) et s'exécute sous l'utilisateur non-root `appuser` (UID `10001`).
 
 ---
 
@@ -212,5 +215,7 @@ Pour naviguer facilement dans les modules, utilisez le tableau récapitulatif de
 | **Backtest Engine** | [Quickstart](./docs/backtester/backtest-engine/quickstart.md) · [Configuration](./docs/backtester/backtest-engine/configuration.md) · [Runner](./docs/backtester/backtest-engine/runner.md) · [Optimization](./docs/backtester/backtest-engine/optimization.md) · [Global Analysis](./docs/backtester/backtest-engine/global-analysis.md) · [Walk-Forward](./docs/backtester/backtest-engine/walk-forward.md) · [Job Store](./docs/backtester/backtest-engine/job-store.md) · [Viewer](./docs/backtester/backtest-engine/viewer.md) · [Performance](./docs/backtester/backtest-engine/performance.md) · [Datasets canoniques](./docs/backtester/backtest-engine/canonical-datasets.md) · [CLI Reference](./docs/backtester/backtest-engine/cli-reference.md) · [Roadmap Multi-devises](./docs/backtester/backtest-engine/currency-conversion-roadmap.md) · [Dépannage](./docs/backtester/backtest-engine/troubleshooting.md) |
 | **VectorBT Bridge** | [Rapport d'Audit](./docs/backtester/vectorbt/vectorbt_audit_report.md) · [Guide d'utilisation](./docs/backtester/vectorbt/README.md) · [Pre-Scan VectorBT](./docs/backtester/vectorbt/vectorbt_prescan.md) |
 | **Launcher** | [Utilisation](./docs/backtester/launcher/utilisation.md) · [Configuration](./docs/backtester/launcher/configuration.md) · [Lanceurs graphiques](./docs/backtester/launcher/desktop-launchers.md) |
-| **Live & Paper Trading** | [Architecture](./docs/live_and_paper_trading/README.md) · [Guide de déploiement](./docs/live_and_paper_trading/deployment_guide.md) · [SignalExecutor](./docs/live_and_paper_trading/signal_executor.md) |
+| **Live & Paper Trading** | [Architecture](./docs/live_and_paper_trading/README.md) · [Guide de déploiement](./docs/live_and_paper_trading/deployment_guide.md) · [SignalExecutor](./docs/live_and_paper_trading/signal_executor.md) · [Execution Guards](./docs/live_and_paper_trading/execution_guards.md) · [Kill Switch](./docs/live_and_paper_trading/kill_switch.md) · [Monitoring Render](./docs/live_and_paper_trading/render_monitoring_runbook.md) |
 | **Architecture** | [Architecture globale](./docs/backtester/architecture.md) |
+
+*Guidé par documentation/SKILL.md — sections: Structure README, Focus on Why, Validation ponctuation.*

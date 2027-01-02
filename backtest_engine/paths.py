@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
+
+
 def _parse_dotenv(repo_root: Path) -> dict[str, str]:
     """Parse the .env file locally and return a dict of key-value pairs."""
-    env_vars = {}
+    env_vars: dict[str, str] = {}
     env_path = repo_root / ".env"
     if not env_path.is_file():
         return env_vars
@@ -22,8 +26,8 @@ def _parse_dotenv(repo_root: Path) -> dict[str, str]:
                     value = value.strip().strip("\"'")
                     if key:
                         env_vars[key] = value
-    except Exception:
-        pass  # Silent failure for robust execution
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Unable to read .env at %s: %s", env_path, exc)
     return env_vars
 
 def get_reports_dir(repo_root: Path | str | None = None) -> Path:

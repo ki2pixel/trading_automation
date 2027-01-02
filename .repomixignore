@@ -1,0 +1,72 @@
+# Secrets et etats runtime (double filet en complement de .gitignore)
+.env
+.env.*
+!.env.template
+*.log
+trading_audit.log
+*.db
+*.sqlite
+.coverage
+.coverage.*
+
+# Contexte interne agent & regles detaillees (AGENTS.md suffit ; evite les biais)
+memory-bank/
+.agents/
+
+# Donnees volumineuses, caches et artefacts
+storage/
+reports/
+debug/
+financial_datasets/
+SheetsFinance_Export/
+SheetsFinance_Classeur/
+strategy_reports_optipie/
+trading_view_sample_report/
+scratch/
+.idea/
+.commandcode/
+.shrimp_task_manager/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Documentation externe / notebooks / historiques d'audit / Pine bruts
+docs/beyasian/
+docs/recherches/
+docs/audit/
+docs/codex/
+docs/indicators/
+docs/optimisation_tracking/
+docs/optuna/
+docs/rapidapi/
+docs/sheetsfinance/
+docs/strategies/
+docs/upstash/
+docs/trading212/API/api.json
+docs/trading212/*.md
+docs/trading212/*.html
+docs/backtester/backtest-engine/
+docs/backtester/collector/
+docs/backtester/launcher/
+docs/backtester/vectorbt/
+pine_scripts/
+ressources/
+
+# Dependances front-end tierces minifiees et binaires
+**/vendor/
+*.min.js
+*.png
+*.jpg
+*.jpeg
+*.ico
+*.pdf
+*.xlsx
+*.parquet
+*.zip
+*.tar.gz
+*.csv
+
+# Outillage de packaging d'audit (ne pas s'auto-inclure)
+audit_bundles/
+configs/repomix/
+scripts/build_audit_bundles.sh

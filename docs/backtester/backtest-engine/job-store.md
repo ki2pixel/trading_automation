@@ -22,7 +22,7 @@ Le **Job Store SQLite** est là pour t'éviter ce cauchemar. En isolant la gesti
 └──────────────────────┬───────────────────────────────┘
                        │
 ┌──────────────────────▼───────────────────────────────┐
-│                 Worker Thread (psycopg2 sync)         │
+│                 Worker Process (SQLite local)         │
 │  Poll SQLite → pick PENDING job → execute → update   │
 └──────────────────────────────────────────────────────┘
 ```
@@ -33,29 +33,39 @@ Le **Job Store SQLite** est là pour t'éviter ce cauchemar. En isolant la gesti
 
 ### Chiffrement SQLCipher (AES-256)
 
-Depuis la Phase 1 du plan de remédiation sécurité (2026-07-04), la base SQLite est chiffrée avec SQLCipher (AES-256). Sans la clé de chiffrement, les données des jobs sont illisibles — même avec un accès physique au fichier `.sqlite`.
+Depuis la Phase 1 du plan de remédiation sécurité (2026-07-04), la base SQLite est chiffrée avec SQLCipher (AES-256) lorsque `SQLITE_ENCRYPTION_KEY` est définie et que `sqlcipher3` est installé. En production (`ENVIRONMENT=production` ou variable `RENDER` présente), l'absence de `sqlcipher3` alors que `SQLITE_ENCRYPTION_KEY` est configurée provoque un `ImportError` immédiat; en développement local, un avertissement est journalisé et le repli s'effectue sur `sqlite3` non chiffré.
 
 ```python
-# Configuration dans job_store.py
-SQLITE_PRAGMA_KEY = os.environ["SQLCIPHER_KEY"]  # Clé AES-256
+# Configuration réelle dans backtest_engine/job_store.py
+encryption_key = os.getenv("SQLITE_ENCRYPTION_KEY")
 ```
 
 ### Signatures HMAC-SHA256
 
-Chaque job est signé cryptographiquement pour prévenir l'altération des données :
+Chaque job est signé cryptographiquement avec `JOB_STORE_HMAC_SECRET` pour prévenir l'altération des données :
 
 ```python
-def compute_job_signature(job_id, created_at, request_json, status, output_dir):
-    message = f"{job_id}|{created_at}|{request_json}|{status}|{output_dir}".encode("utf-8")
-    key = os.environ["JOB_SIGNING_KEY"].encode()
-    return hmac.new(key, message, hashlib.sha256).hexdigest()
+def calculate_job_signature(
+    job_id: str,
+    created_at: float,
+    request_json: str,
+    status: str,
+    output_dir: str | None,
+    secret: str,
+) -> str:
+    output_dir_str = output_dir or ""
+    message = f"{job_id}|{created_at}|{request_json}|{status}|{output_dir_str}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
 ```
 
-La signature est vérifiée à chaque lecture du job. Une signature invalide lève `JobSignatureError` et le job est marqué comme corrompu.
+La signature est vérifiée à chaque lecture (`_verify_job_signature`). Une signature absente en production ou invalide lève `JobIntegrityError` (sous-classe de `ValueError`).
 
-### Fail-Fast au démarrage
+### Fail-Fast en production
 
-Conformément à §2.2, le Job Store valide la présence de `SQLCIPHER_KEY` et `JOB_SIGNING_KEY` au démarrage. Si les clés sont absentes, l'application lève une exception explicite et refuse de démarrer.
+Dans [job_store.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/job_store.py), la détection `is_prod = os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("RENDER") is not None` impose :
+- `JOB_STORE_HMAC_SECRET` obligatoire (`ValueError` si absent en production);
+- `sqlcipher3` obligatoire dès que `SQLITE_ENCRYPTION_KEY` est renseignée (`ImportError` sinon);
+- présence de la colonne `signature` vérifiée sur chaque ligne lue (`JobIntegrityError` si nulle ou altérée).
 
 ---
 
@@ -96,13 +106,14 @@ Le moteur interprète automatiquement les codes de sortie système courants pour
 
 ---
 
-## Maintenance automatique de la base de données
+## Rétention et hygiène de la base de données
 
-Une base de données qui grossit sans fin finit par ralentir le système. Notre Job Store intègre un service de nettoyage automatique pour rester léger :
+Pour éviter une croissance illimitée du fichier SQLite, [job_store.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/job_store.py) applique deux mécanismes natifs :
 
-- **Vacuum automatique** : Exécuté après chaque complétion de job
-- **Purge des anciens jobs** : Les jobs terminés depuis plus de 30 jours sont archivés
-- **Nettoyage des jobs corrompus** : Les jobs avec signature invalide sont isolés
+- **Plafond de rétention (`_enforce_limit_locked`)** : dès que le nombre total de jobs dépasse `_max_jobs`, les plus anciens jobs dont le statut n'est pas dans `ACTIVE_STATUSES` sont supprimés par ordre de `created_at` croissant.
+- **Effacement sécurisé (`PRAGMA secure_delete=ON`)** : les pages libérées sont écrasées lors des suppressions, en complément de `PRAGMA busy_timeout=30000`.
+
+*Note : aucune purge calendaire à 30 jours ni `VACUUM` automatique n'est exécuté par `job_store.py`; ces opérations relèvent d'une maintenance externe si nécessaire.*
 
 ---
 
@@ -118,4 +129,4 @@ Le Job Store utilise `threading.RLock` pour protéger les accès concurrents ent
 
 ---
 
-*Guidé par documentation/SKILL.md — sections: TL;DR, Problem-First, Architecture, Golden Rule.*
+*Guidé par documentation/SKILL.md — sections: TL;DR, Problem-First, Comparaison/Architecture, Golden Rule, Validation ponctuation.*

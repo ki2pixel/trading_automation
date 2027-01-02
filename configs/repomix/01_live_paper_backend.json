@@ -1,0 +1,59 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "output": {
+    "filePath": "audit_bundles/01_live_paper_backend.xml",
+    "style": "xml",
+    "filePathStyle": "target-relative",
+    "parsableStyle": false,
+    "fileSummary": true,
+    "directoryStructure": true,
+    "includeFullDirectoryStructure": true,
+    "showLineNumbers": true,
+    "removeComments": false,
+    "removeEmptyLines": false,
+    "compress": false,
+    "topFilesLength": 15,
+    "tokenBudget": 240000,
+    "instructionFilePath": "configs/repomix/instructions/base_audit.md",
+    "patterns": [
+      { "pattern": "backtest_engine/strategies/strategy_base.py", "compress": true },
+      { "pattern": "backtest_engine/strategies/_*.py", "compress": true },
+      { "pattern": "backtest_engine/strategy_registry.py", "compress": true },
+      { "pattern": "backtest_engine/canonical.py", "compress": true },
+      { "pattern": "backtest_engine/broker.py", "compress": true }
+    ],
+    "git": {
+      "sortByChanges": true,
+      "includeDiffs": false,
+      "includeLogs": false
+    }
+  },
+  "include": [
+    "run_ingestor.py",
+    "run_paper_trader.py",
+    "backtest_engine/live/**/*.py",
+    "backtest_engine/strategies/strategy_base.py",
+    "backtest_engine/strategies/_*.py",
+    "backtest_engine/strategy_registry.py",
+    "backtest_engine/canonical.py",
+    "backtest_engine/broker.py",
+    "configs/market_hours.json",
+    "docs/live_and_paper_trading/**",
+    "docs/trading212/API/README.md",
+    "docs/trading212/API/api.md"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      "backtest_engine/live/paper_trading/static/**"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  },
+  "tokenCount": {
+    "encoding": "o200k_base"
+  }
+}

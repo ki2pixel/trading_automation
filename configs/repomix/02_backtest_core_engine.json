@@ -1,0 +1,52 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "output": {
+    "filePath": "audit_bundles/02_backtest_core_engine.xml",
+    "style": "xml",
+    "filePathStyle": "target-relative",
+    "parsableStyle": false,
+    "fileSummary": true,
+    "directoryStructure": true,
+    "includeFullDirectoryStructure": true,
+    "showLineNumbers": true,
+    "removeComments": false,
+    "removeEmptyLines": false,
+    "compress": false,
+    "topFilesLength": 15,
+    "tokenBudget": 240000,
+    "instructionFilePath": "configs/repomix/instructions/base_audit.md",
+    "patterns": [
+      { "pattern": "backtest_engine/strategies/strategy_base.py", "compress": true },
+      { "pattern": "backtest_engine/strategies/_*.py", "compress": true },
+      { "pattern": "backtest_engine/live/utils.py", "compress": true },
+      { "pattern": "backtest_engine/live/controls.py", "compress": true }
+    ],
+    "git": {
+      "sortByChanges": true,
+      "includeDiffs": false,
+      "includeLogs": false
+    }
+  },
+  "include": [
+    "backtest_engine/*.py",
+    "backtest_engine/vectorbt_bridge/**",
+    "backtest_engine/strategies/strategy_base.py",
+    "backtest_engine/strategies/_*.py",
+    "backtest_engine/live/utils.py",
+    "backtest_engine/live/controls.py"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      "backtest_engine/web.py"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  },
+  "tokenCount": {
+    "encoding": "o200k_base"
+  }
+}

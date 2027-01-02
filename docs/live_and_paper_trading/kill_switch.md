@@ -150,7 +150,9 @@ Les services d'exécution (`OrderExecutionService` et `SignalExecutor`) revérif
 
 ## Références
 
-- **Code source** : `backtest_engine/live/kill_switch.py` (465 LOC)
-- **Audit sécurité** : `docs/audit/paper-trading-backend-2026-07-26.md`
-- **Skill associé** : `execution-order-routing` — FSM d'ordre et idempotence
-- **Skill associé** : `risk-money-management` — circuit breakers et drawdown limits
+- **Code source** : [kill_switch.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/live/kill_switch.py) (608 lignes, 505 LOC de code)
+- **Audit sécurité** : [paper-trading-backend-2026-07-26.md](file:///home/kidpixel/trading_automation_v2/docs/audit/old/paper-trading-backend-2026-07-26.md)
+- **Skill associé** : `execution-order-routing` : FSM d'ordre et idempotence
+- **Skill associé** : `risk-money-management` : circuit breakers et drawdown limits
+
+*Guidé par documentation/SKILL.md — sections: TL;DR, Problem-First, Comparaison, Golden Rule, Validation ponctuation.*

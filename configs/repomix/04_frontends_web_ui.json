@@ -1,0 +1,47 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "output": {
+    "filePath": "audit_bundles/04_frontends_web_ui.xml",
+    "style": "xml",
+    "filePathStyle": "target-relative",
+    "parsableStyle": false,
+    "fileSummary": true,
+    "directoryStructure": true,
+    "includeFullDirectoryStructure": true,
+    "showLineNumbers": true,
+    "removeComments": false,
+    "removeEmptyLines": false,
+    "compress": false,
+    "topFilesLength": 15,
+    "tokenBudget": 180000,
+    "instructionFilePath": "configs/repomix/instructions/base_audit.md",
+    "patterns": [
+      { "pattern": "backtest_engine/live/paper_trading/api.py", "compress": true },
+      { "pattern": "backtest_engine/job_store.py", "compress": true }
+    ],
+    "git": {
+      "sortByChanges": true,
+      "includeDiffs": false,
+      "includeLogs": false
+    }
+  },
+  "include": [
+    "backtest_engine/live/paper_trading/static/**",
+    "backtest_engine/web_static/**",
+    "backtest_engine/web.py",
+    "backtest_engine/live/paper_trading/api.py",
+    "backtest_engine/job_store.py"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": []
+  },
+  "security": {
+    "enableSecurityCheck": true
+  },
+  "tokenCount": {
+    "encoding": "o200k_base"
+  }
+}

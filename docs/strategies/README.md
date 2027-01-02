@@ -1,6 +1,6 @@
 # Stratégies de Trading
 
-Ce répertoire regroupe l'ensemble des stratégies disponibles dans le moteur de backtest. Le système intègre 16 stratégies traduits ou inspirés de Pine Script, optimisées localement en Python et Numba.
+Ce répertoire regroupe l'ensemble des stratégies du moteur de backtest : **16 stratégies enregistrées** dans [strategy_registry.py](file:///home/kidpixel/trading_automation_v2/backtest_engine/strategy_registry.py) (chargées paresseusement), plus 1 module présent sur disque non enregistré (`noise_boundary_kernel.py`), traduites ou inspirées de Pine Script et optimisées en Python/Numba.
 
 ## Indicateurs Techniques
 
@@ -25,7 +25,7 @@ Ces stratégies visent à capturer des mouvements directionnels longs. Elles sou
 ### 2. Retour à la Moyenne & Intraday (Mean Reversion)
 Stratégies cherchant à exploiter les extrêmes de prix et les épuisements de momentum.
 *   **Noise Boundary Intraday** : Bandes de volatilité ancrées à l'ouverture quotidienne et au close de la veille; intègre des sorties complexes en escalier (ladder exits). Guide technique : [noise_boundary_intraday.md](./noise_boundary_intraday.md).
-*   **Noise Boundary Kernel** : Version optimisée avec noyaux mathématiques (KDE) pour une estimation de densité du bruit plus précise. [Fiche technique](./noise_boundary_kernel.md)
+*   **Noise Boundary Kernel** : version expérimentale avec noyaux mathématiques (KDE) pour une estimation de densité du bruit plus précise; **module présent dans `backtest_engine/strategies/noise_boundary_kernel.py` mais non enregistré dans `StrategyRegistry`**. [Fiche technique](./noise_boundary_kernel.md)
 *   **Cybernetic Trading (Transformée de Hilbert)** : Traitement de signal par quadrature et phase pour identifier le cycle dominant sans lag. Guide technique : [cybernetic_hilbert.md](./cybernetic_hilbert.md).
 *   **Smart Trader Geometric** : Analyse géométrique isotrope mesurant l'aire et les distances par rapport aux pivots sans aucun lissage temporel. [Fiche technique](./smart_trader_geometric.md)
 
@@ -70,3 +70,5 @@ StrategyRegistry.register(
 ```
 
 Pour comprendre comment paramétrer au mieux les optimisations de chaque stratégie et éviter le sur-ajustement (curve-fitting), consultez la [Feuille de Route d'Optimisation](../../configs/strategies/README_OPTIMIZATION_ROADMAP.md).
+
+*Guidé par documentation/SKILL.md — sections: Focus on Why, Validation ponctuation.*

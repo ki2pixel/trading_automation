@@ -96,3 +96,6 @@ scratch/
 
 # Debug files
 debug/
+
+# Generated Repomix AI audit bundles
+/audit_bundles/
