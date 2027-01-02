@@ -61,9 +61,8 @@ class TestDBSetupMigration:
             test_db_url = self.get_test_db_url(schema_name)
             
             with patch.dict(os.environ, {"DATABASE_URL": test_db_url}):
-                with patch("backtest_engine.live.paper_trading.db_setup.DATABASE_URL", test_db_url):
-                    from backtest_engine.live.paper_trading.db_setup import init_db
-                    init_db()
+                from backtest_engine.live.paper_trading.db_setup import init_db
+                init_db()
 
             # Then: Verify all tables and constraints were created successfully
             with psycopg2.connect(test_db_url) as conn:
@@ -149,9 +148,8 @@ class TestDBSetupMigration:
             
             with patch("backtest_engine.live.paper_trading.db_setup.SEED_CONFIGS", test_configs):
                 with patch.dict(os.environ, {"DATABASE_URL": test_db_url}):
-                    with patch("backtest_engine.live.paper_trading.db_setup.DATABASE_URL", test_db_url):
-                        from backtest_engine.live.paper_trading.db_setup import init_db
-                        init_db()
+                    from backtest_engine.live.paper_trading.db_setup import init_db
+                    init_db()
 
             # Verify the backfilled results from the first migration run
             with psycopg2.connect(test_db_url) as conn:
@@ -159,14 +157,14 @@ class TestDBSetupMigration:
                     cur.execute("SELECT asset, timeframe FROM paper_positions ORDER BY asset")
                     positions = {row['asset']: row['timeframe'] for row in cur.fetchall()}
                     
-                    # AAPL had 1 config ('15m') -> Should match '15m'
-                    assert positions['AAPL'] == '15m'
+                    # AAPL had 1 config ('15m') -> Should match '15m' (canonical lowercase)
+                    assert positions['aapl'] == '15m'
                     
                     # MSFT had 2 configs ('5m', '1h') -> Should be quarantined as 'AMBIGUOUS'
-                    assert positions['MSFT'] == 'AMBIGUOUS'
+                    assert positions['msft'] == 'AMBIGUOUS'
                     
                     # TSLA had 0 configs -> Should keep default '1m'
-                    assert positions['TSLA'] == '1m'
+                    assert positions['tsla'] == '1m'
 
             # 3. Simulate post-migration operation:
             # We insert a new legitimate 1m position for MSFT (a strategy with multiple configurations)
@@ -175,7 +173,7 @@ class TestDBSetupMigration:
                 with conn.cursor() as cur:
                     cur.execute("""
                         INSERT INTO paper_positions (asset, strategy_name, qty, entry_price, current_price, timeframe) 
-                        VALUES ('MSFT', 'test_dual_tf', 10, 310.0, 310.0, '1m')
+                        VALUES ('msft', 'test_dual_tf', 10, 310.0, 310.0, '1m')
                     """)
 
             # Force re-initialization of pool for the reboot run
@@ -184,15 +182,14 @@ class TestDBSetupMigration:
             # 4. When: Running init_db again (simulating a system reboot)
             with patch("backtest_engine.live.paper_trading.db_setup.SEED_CONFIGS", test_configs):
                 with patch.dict(os.environ, {"DATABASE_URL": test_db_url}):
-                    with patch("backtest_engine.live.paper_trading.db_setup.DATABASE_URL", test_db_url):
-                        from backtest_engine.live.paper_trading.db_setup import init_db
-                        init_db()
+                    from backtest_engine.live.paper_trading.db_setup import init_db
+                    init_db()
 
             # Then: Verify that the legitimate post-migration 1m position was NOT modified to 'AMBIGUOUS'
             with psycopg2.connect(test_db_url) as conn:
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
                     # Check the positions in the database
-                    cur.execute("SELECT asset, timeframe, qty FROM paper_positions WHERE asset = 'MSFT' ORDER BY qty")
+                    cur.execute("SELECT asset, timeframe, qty FROM paper_positions WHERE asset = 'msft' ORDER BY qty")
                     msft_positions = cur.fetchall()
                     assert len(msft_positions) == 2
                     
@@ -269,9 +266,8 @@ class TestDBSetupMigration:
             
             with patch("backtest_engine.live.paper_trading.db_setup.SEED_CONFIGS", test_configs):
                 with patch.dict(os.environ, {"DATABASE_URL": test_db_url}):
-                    with patch("backtest_engine.live.paper_trading.db_setup.DATABASE_URL", test_db_url):
-                        from backtest_engine.live.paper_trading.db_setup import init_db
-                        init_db()
+                    from backtest_engine.live.paper_trading.db_setup import init_db
+                    init_db()
 
             # Then: Verify that the corrupted databases were correctly audited and repaired
             with psycopg2.connect(test_db_url) as conn:
@@ -281,17 +277,17 @@ class TestDBSetupMigration:
                     positions = {row['asset']: row['timeframe'] for row in cur.fetchall()}
                     
                     # AAPL is repaired to '15m'
-                    assert positions['AAPL'] == '15m'
+                    assert positions['aapl'] == '15m'
                     
-                    assert positions['MSFT'] == '1h'
-                    assert positions['TSLA'] == '1m'
+                    assert positions['msft'] == '1h'
+                    assert positions['tsla'] == '1m'
 
                     cur.execute("""
                         SELECT original_timeframe, candidate_timeframes, review_status
                         FROM paper_position_timeframe_reviews
                         WHERE position_id = (
                             SELECT id FROM paper_positions
-                            WHERE asset = 'MSFT' AND strategy_name = 'test_dual_tf'
+                            WHERE asset = 'msft' AND strategy_name = 'test_dual_tf'
                         )
                           AND migration_version = 2
                     """)
@@ -309,14 +305,13 @@ class TestDBSetupMigration:
             self.conn_module._db_pool = None
             with patch("backtest_engine.live.paper_trading.db_setup.SEED_CONFIGS", test_configs):
                 with patch.dict(os.environ, {"DATABASE_URL": test_db_url}):
-                    with patch("backtest_engine.live.paper_trading.db_setup.DATABASE_URL", test_db_url):
-                        init_db()
+                    init_db()
 
             with psycopg2.connect(test_db_url) as conn:
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
                     cur.execute("""
                         SELECT timeframe FROM paper_positions
-                        WHERE asset = 'MSFT' AND strategy_name = 'test_dual_tf'
+                        WHERE asset = 'msft' AND strategy_name = 'test_dual_tf'
                     """)
                     assert cur.fetchone()['timeframe'] == '1h'
                     cur.execute("""
@@ -340,12 +335,11 @@ class TestDBSetupMigration:
 
         try:
             with patch.dict(os.environ, {"DATABASE_URL": test_db_url}):
-                with patch("backtest_engine.live.paper_trading.db_setup.DATABASE_URL", test_db_url):
-                    from backtest_engine.live.paper_trading.db_setup import init_db
-                    init_db()
-                    # When: la migration est rejouée (idempotence)
-                    self.conn_module._db_pool = None
-                    init_db()
+                from backtest_engine.live.paper_trading.db_setup import init_db
+                init_db()
+                # When: la migration est rejouée (idempotence)
+                self.conn_module._db_pool = None
+                init_db()
 
             # Then: la colonne exit_reason existe et une seule ligne de version 4 est enregistrée
             with psycopg2.connect(test_db_url) as conn:

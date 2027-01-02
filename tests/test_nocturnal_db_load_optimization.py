@@ -388,13 +388,14 @@ def test_db_setup_v5_drops_redundant_index_and_handles_idempotency_and_empty_url
         (True,),   # v2_applied
         (True,),   # table_exists (paper_positions)
         (True,),   # timeframe_column_exists
+        (True,),   # v7_applied (pas de migration v7 dans ce cas)
         (True,),   # v3_applied
         (True,),   # v4_applied
         (False,),  # v5_applied -> declenche DROP INDEX v5
     ]
 
     with (
-        patch.object(db_setup, "DATABASE_URL", "postgresql://user:pass@localhost:5432/db"),
+        patch.dict("os.environ", {"DATABASE_URL": "postgresql://user:pass@localhost:5432/db"}),
         patch("backtest_engine.live.connection.get_sync_connection", return_value=mock_cm),
     ):
         # When: Execution d'init_db
@@ -418,13 +419,14 @@ def test_db_setup_v5_drops_redundant_index_and_handles_idempotency_and_empty_url
         (True,),  # v2
         (True,),  # table_exists
         (True,),  # timeframe_column_exists
+        (True,),  # v7_applied = True
         (True,),  # v3
         (True,),  # v4
         (True,),  # v5_applied = True
     ]
 
     with (
-        patch.object(db_setup, "DATABASE_URL", "postgresql://user:pass@localhost:5432/db"),
+        patch.dict("os.environ", {"DATABASE_URL": "postgresql://user:pass@localhost:5432/db"}),
         patch("backtest_engine.live.connection.get_sync_connection", return_value=mock_cm),
     ):
         db_setup.init_db()
@@ -434,7 +436,7 @@ def test_db_setup_v5_drops_redundant_index_and_handles_idempotency_and_empty_url
 
     # Given (TC-E-06 partie 2): DATABASE_URL vide
     with (
-        patch.object(db_setup, "DATABASE_URL", ""),
+        patch.dict("os.environ", {"DATABASE_URL": ""}),
         patch("backtest_engine.live.connection.get_sync_connection") as mock_sync_conn,
     ):
         db_setup.init_db()

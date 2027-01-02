@@ -119,7 +119,7 @@ class TestPaperTradingLogging:
         call_args = mock_conn.fetch.call_args
         query = call_args[0][0]
         assert "status = $1" in query
-        assert "asset = $2" in query
+        assert "LOWER(asset) = LOWER($2)" in query
         # Positional params: status, asset, limit
         assert call_args[0][1] == "EXECUTED"
         assert call_args[0][2] == "AAPL"

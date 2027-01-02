@@ -1,7 +1,8 @@
 import os
 import requests
+import psycopg2
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import pytz
 import logging
 from typing import Optional
@@ -92,13 +93,24 @@ def parse_and_insert(t212_ticker, candles, conn):
                 high_val = Decimal(str(candle.get("high", 0))) * ratio
                 low_val = Decimal(str(candle.get("low", 0))) * ratio
                 close_val = Decimal(str(candle.get("close", 0))) * ratio
+                values = (open_val, high_val, low_val, close_val)
 
-                if open_val == Decimal("0"):
+                if not all(v.is_finite() and v > 0 for v in values):
+                    logger.warning(
+                        "[WarmUp] OHLC invalide ignoré pour %s à %s: %s",
+                        t212_ticker, dt_val, values,
+                    )
+                    continue
+                if not (low_val <= min(open_val, close_val) and max(open_val, close_val) <= high_val):
+                    logger.warning(
+                        "[WarmUp] Incohérence OHLC ignorée pour %s à %s: %s",
+                        t212_ticker, dt_val, values,
+                    )
                     continue
 
                 records.append((t212_ticker.lower(), dt_val, open_val, high_val, low_val, close_val))
-            except Exception as e:
-                logger.exception(f"[WarmUp] Erreur parsing bougie {candle} pour {t212_ticker}: {e}")
+            except (InvalidOperation, KeyError, TypeError, ValueError, OverflowError, OSError) as e:
+                logger.warning(f"[WarmUp] Erreur parsing bougie {candle} pour {t212_ticker}: {e}")
 
         if records:
             try:
@@ -106,17 +118,20 @@ def parse_and_insert(t212_ticker, candles, conn):
                     INSERT INTO live_candles_1m (ticker, timestamp_minute, open, high, low, close)
                     VALUES (%s, date_trunc('minute', %s::timestamptz), %s, %s, %s, %s)
                     ON CONFLICT (ticker, timestamp_minute)
-                    DO UPDATE SET
-                        open = EXCLUDED.open,
-                        high = EXCLUDED.high,
-                        low = EXCLUDED.low,
-                        close = EXCLUDED.close;
+                    DO NOTHING;
                 """, records)
-                inserted = len(records)
-            except Exception as e:
+                inserted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            except psycopg2.Error as e:
                 logger.exception(f"[WarmUp] Erreur insertion batch pour {t212_ticker}: {e}")
+                conn.rollback()
+                return
 
-        conn.commit()
+        try:
+            conn.commit()
+        except psycopg2.Error as e:
+            logger.exception(f"[WarmUp] Erreur commit pour {t212_ticker}: {e}")
+            conn.rollback()
+            return
         logger.info(f"[WarmUp] {inserted} bougies insérées pour {t212_ticker}")
 
 def run_warmup():

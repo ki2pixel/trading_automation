@@ -11,18 +11,20 @@ uses float for vectorized performance (compatible with Pandas/NumPy).
 """
 
 import logging
+import threading
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Optional, Tuple
 
 import pandas as pd
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 logger = logging.getLogger("papertrader.execution_guards")
 
 # A-08: Intraday cache for previous-day close (constant within a calendar day per asset)
 _prev_close_cache: dict[Tuple[str, date], Optional[Decimal]] = {}
+_prev_close_cache_lock = threading.RLock()
 
 
 def compute_previous_day_close(
@@ -44,9 +46,12 @@ def compute_previous_day_close(
     au cycle suivant.
     """
     today = now_utc.date()
-    cache_key = (asset.lower(), today)
-    if cache_key in _prev_close_cache:
-        return _prev_close_cache[cache_key]
+    cache_asset = asset.strip().lower() if asset else ""
+    cache_key = (cache_asset, today) if cache_asset else None
+    if cache_key is not None:
+        with _prev_close_cache_lock:
+            if cache_key in _prev_close_cache:
+                return _prev_close_cache[cache_key]
 
     if df_1m.empty:
         result = None
@@ -65,12 +70,13 @@ def compute_previous_day_close(
                 else:
                     result = Decimal(str(prev_days.iloc[-1]))
 
-    if result is not None:
-        _prev_close_cache[cache_key] = result
-    # Evict stale entries (previous days)
-    stale = [k for k in _prev_close_cache if k[1] < today]
-    for k in stale:
-        del _prev_close_cache[k]
+    with _prev_close_cache_lock:
+        if result is not None and cache_key is not None:
+            _prev_close_cache[cache_key] = result
+        # Evict stale entries (previous days)
+        stale = [k for k in _prev_close_cache if k[1] < today]
+        for k in stale:
+            del _prev_close_cache[k]
     return result
 
 
@@ -89,7 +95,13 @@ def resolve_max_entry_price(
 
     Raises ValueError on degenerate inputs (e.g. buffer_pct < 0).
     """
-    if buffer_pct < 0:
+    try:
+        buffer_decimal = Decimal(str(buffer_pct))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"buffer_pct must be a finite number, got {buffer_pct}") from exc
+    if not buffer_decimal.is_finite():
+        raise ValueError(f"buffer_pct must be finite, got {buffer_pct}")
+    if buffer_decimal < 0:
         raise ValueError(f"buffer_pct must be >= 0, got {buffer_pct}")
 
     prev_close = compute_previous_day_close(df_1m, now_utc, asset=asset)
@@ -100,7 +112,7 @@ def resolve_max_entry_price(
         )
         return static_max, "static_fallback"
 
-    cap = prev_close * Decimal(str(1.0 + buffer_pct))
+    cap = prev_close * (Decimal("1") + buffer_decimal)
     logger.info(
         "[ExecutionGuards] Dynamic MEP cap=%.6f (prev_close=%.6f, buffer=%.2f%%)",
         float(cap),
@@ -209,18 +221,26 @@ def count_bars_since_entry(
     """
     if opened_at is None:
         return 0
-    idx = agg_index
-    if idx.tz is None and opened_at.tzinfo is None:
-        pass
-    elif idx.tz is None:
+    idx = pd.DatetimeIndex(agg_index)
+    if idx.tz is None:
         idx = idx.tz_localize("UTC")
-    elif opened_at.tzinfo is not None:
-        pass
     else:
-        opened_at = opened_at.replace(tzinfo=timezone.utc)
+        idx = idx.tz_convert("UTC")
 
-    after_entry = idx[idx > opened_at]
-    bars = after_entry[after_entry <= last_closed_time]
+    opened_ts = pd.Timestamp(opened_at)
+    if opened_ts.tzinfo is None:
+        opened_ts = opened_ts.tz_localize("UTC")
+    else:
+        opened_ts = opened_ts.tz_convert("UTC")
+
+    last_closed_ts = pd.Timestamp(last_closed_time)
+    if last_closed_ts.tzinfo is None:
+        last_closed_ts = last_closed_ts.tz_localize("UTC")
+    else:
+        last_closed_ts = last_closed_ts.tz_convert("UTC")
+
+    after_entry = idx[idx > opened_ts]
+    bars = after_entry[after_entry <= last_closed_ts]
     return len(bars)
 
 

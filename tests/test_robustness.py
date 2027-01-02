@@ -2,7 +2,7 @@ import os
 import time
 import pytest
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, AsyncMock
 from fastapi import Request
 from fastapi.testclient import TestClient
 
@@ -91,7 +91,13 @@ def test_global_handler_paper_trader():
     """
     client = TestClient(paper_app, raise_server_exceptions=False)
 
-    with patch("run_paper_trader.verify_session_token", return_value=(True, "admin", int(time.time()) + 3600)):
+    with (
+        patch(
+            "run_paper_trader.verify_session_token_with_jti",
+            return_value=(True, "admin", int(time.time()) + 3600, "test-jti"),
+        ),
+        patch("run_paper_trader._is_session_revoked", AsyncMock(return_value=False)),
+    ):
         client.cookies.set("paper_trader_session", "mock_token")
         with patch("backtest_engine.live.paper_trading.api._get_pool", side_effect=RuntimeError("Mock DB pool crashed!")):
             with patch.dict(os.environ, {"ENVIRONMENT": "production", "DEBUG": "false"}):

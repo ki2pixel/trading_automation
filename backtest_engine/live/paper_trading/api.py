@@ -2,6 +2,7 @@ import os
 import json
 import asyncio
 import logging
+import math
 import collections
 import threading
 import secrets
@@ -47,6 +48,52 @@ log_buffer = collections.deque(maxlen=1000)
 log_lock = threading.Lock()
 _log_seq_counter = 0
 _log_seq_lock = threading.Lock()
+_sse_connections_lock = threading.Lock()
+_sse_active_connections = 0
+DEFAULT_SSE_MAX_CONNECTIONS = 5
+
+HEARTBEAT_DEFAULT_INGEST_INTERVAL_SECONDS = 60
+HEARTBEAT_FRESH_MULTIPLIER = 1.5
+HEARTBEAT_STALE_MULTIPLIER = 3.0
+
+def _sse_max_connections() -> int:
+    raw = os.getenv("SSE_MAX_CONNECTIONS", str(DEFAULT_SSE_MAX_CONNECTIONS))
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_SSE_MAX_CONNECTIONS
+    return max(1, value)
+
+def _try_acquire_sse_slot() -> bool:
+    global _sse_active_connections
+    with _sse_connections_lock:
+        if _sse_active_connections >= _sse_max_connections():
+            return False
+        _sse_active_connections += 1
+        return True
+
+def _release_sse_slot() -> None:
+    global _sse_active_connections
+    with _sse_connections_lock:
+        if _sse_active_connections > 0:
+            _sse_active_connections -= 1
+
+def _heartbeat_thresholds() -> tuple[float, float]:
+    raw = os.getenv("T212_POLLING_INTERVAL", str(HEARTBEAT_DEFAULT_INGEST_INTERVAL_SECONDS))
+    try:
+        interval = float(raw)
+    except ValueError:
+        interval = float(HEARTBEAT_DEFAULT_INGEST_INTERVAL_SECONDS)
+    if not math.isfinite(interval) or interval <= 0:
+        interval = float(HEARTBEAT_DEFAULT_INGEST_INTERVAL_SECONDS)
+    return interval * HEARTBEAT_FRESH_MULTIPLIER, interval * HEARTBEAT_STALE_MULTIPLIER
+
+class _SseStreamingResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            _release_sse_slot()
 
 class DequeLogHandler(logging.Handler):
     def emit(self, record):
@@ -79,72 +126,90 @@ async def _get_pool():
         raise HTTPException(status_code=503, detail=str(e))
 
 
+MAX_INDICATOR_NUMBER = 1e12
+MAX_INDICATOR_STRING_LENGTH = 256
+
+
 class IndicatorParamsModel(BaseModel):
     """
     Validated indicator parameters for paper trading strategy configs.
 
     Common engine keys are typed explicitly. Strategy-specific keys
     from overrides_from_mapping_function are allowed via extra='allow'
-    but all values must be primitive types (no nested dicts/lists).
+    but all values must be finite primitive types (no nested dicts/lists).
     """
-    model_config = ConfigDict(extra='allow')
+    model_config = ConfigDict(extra='allow', allow_inf_nan=False)
 
     # Precision & currency keys (used directly by engine.py)
-    quantity_precision: int | None = None
-    account_currency: str | None = None
-    asset_currency: str | None = None
-    point_value: float | None = None
+    quantity_precision: int | None = Field(default=None, ge=0, le=12)
+    account_currency: str | None = Field(default=None, max_length=16)
+    asset_currency: str | None = Field(default=None, max_length=16)
+    point_value: float | None = Field(default=None, gt=0, le=MAX_INDICATOR_NUMBER)
 
     # Bracket exit keys
     use_net_bracket_exits: bool | None = None
     enable_stop_loss: bool | None = None
     enable_take_profit: bool | None = None
-    take_profit_pct: float | None = None
-    stop_loss_pct: float | None = None
-    take_profit_net_percent: float | None = None
-    stop_loss_net_percent: float | None = None
+    take_profit_pct: float | None = Field(default=None, ge=0, le=1000)
+    stop_loss_pct: float | None = Field(default=None, ge=0, le=1000)
+    take_profit_net_percent: float | None = Field(default=None, ge=0, le=1000)
+    stop_loss_net_percent: float | None = Field(default=None, ge=0, le=1000)
 
     # Trailing stop keys
     enable_trailing_stop: bool | None = None
-    trail_profit_pct: float | None = None
-    trail_loss_pct: float | None = None
+    trail_profit_pct: float | None = Field(default=None, ge=0, le=1000)
+    trail_loss_pct: float | None = Field(default=None, ge=0, le=1000)
 
     # Safety stop keys
     use_safety_stop: bool | None = None
-    safety_stop_applies_to: str | None = None
-    safety_stop_mode: str | None = None
-    safety_max_net_loss_mode: str | None = None
-    safety_max_net_loss_cash: float | None = None
-    safety_max_net_loss_percent: float | None = None
-    safety_max_bars_in_trade: int | None = None
+    safety_stop_applies_to: str | None = Field(default=None, max_length=64)
+    safety_stop_mode: str | None = Field(default=None, max_length=64)
+    safety_max_net_loss_mode: str | None = Field(default=None, max_length=64)
+    safety_max_net_loss_cash: float | None = Field(default=None, ge=0, le=MAX_INDICATOR_NUMBER)
+    safety_max_net_loss_percent: float | None = Field(default=None, ge=0, le=1000)
+    safety_max_bars_in_trade: int | None = Field(default=None, ge=0, le=100000)
 
     # Execution guard keys (EX-07)
-    max_entry_price_buffer_pct: float | None = None   # default 0.30
-    min_holding_bars: int | None = None               # default 3; 0 = MHP disabled
-    atr_gate_enabled: bool | None = None              # default True
-    atr_gate_length: int | None = None                # default 14
-    atr_gate_lookback: int | None = None              # default 100
-    atr_gate_percentile: float | None = None          # default 25.0
-    atr_gate_min_bars: int | None = None              # default 20
+    max_entry_price_buffer_pct: float | None = Field(default=None, ge=0, le=100)   # default 0.30
+    min_holding_bars: int | None = Field(default=None, ge=0, le=100000)            # default 3; 0 = MHP disabled
+    atr_gate_enabled: bool | None = None                                           # default True
+    atr_gate_length: int | None = Field(default=None, ge=1, le=10000)              # default 14
+    atr_gate_lookback: int | None = Field(default=None, ge=1, le=100000)           # default 100
+    atr_gate_percentile: float | None = Field(default=None, gt=0, lt=100)          # default 25.0
+    atr_gate_min_bars: int | None = Field(default=None, ge=1, le=100000)           # default 20
 
     @model_validator(mode='before')
     @classmethod
     def validate_primitive_types(cls, data: Any) -> Any:
-        """Reject nested dicts/lists in any input fields to prevent injection."""
+        """Reject nested, oversized or non-finite values in any input field."""
         if isinstance(data, dict):
             for k, v in data.items():
                 if isinstance(v, (dict, list)):
                     raise ValueError(
                         f"Nested structures are not allowed in indicator_params (key: {k}), got {type(v).__name__}"
                     )
+                if isinstance(v, bool) or v is None:
+                    continue
+                if isinstance(v, (int, float)):
+                    if abs(v) > MAX_INDICATOR_NUMBER or not math.isfinite(v):
+                        raise ValueError(
+                            f"Indicator parameter {k} must be a finite bounded number"
+                        )
+                elif isinstance(v, str):
+                    if len(v) > MAX_INDICATOR_STRING_LENGTH:
+                        raise ValueError(
+                            f"Indicator parameter {k} exceeds {MAX_INDICATOR_STRING_LENGTH} characters"
+                        )
         return data
 
 
 class ConfigUpdate(BaseModel):
-    initial_capital: float = Field(gt=0)
-    initial_capital_bucket: float = Field(gt=0)
-    max_capital_bucket: float = Field(gt=0)
-    max_entry_price: float = Field(gt=0)
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    initial_capital: float = Field(gt=0, le=MAX_INDICATOR_NUMBER)
+    initial_capital_bucket: float = Field(gt=0, le=MAX_INDICATOR_NUMBER)
+    max_capital_bucket: float = Field(gt=0, le=MAX_INDICATOR_NUMBER)
+    max_entry_price: float = Field(gt=0, le=MAX_INDICATOR_NUMBER)
     is_active: bool
     indicator_params: IndicatorParamsModel | None = None
 
@@ -409,7 +474,7 @@ async def get_evaluations(limit: int = 100, offset: int = 0, status: str | None 
             params.append(status)
             param_idx += 1
         if asset:
-            conditions.append(f"asset = ${param_idx}")
+            conditions.append(f"LOWER(asset) = LOWER(${param_idx})")
             params.append(asset)
             param_idx += 1
 
@@ -498,38 +563,50 @@ async def update_config(config_id: int, payload: ConfigUpdate):
         run_status = "active" if payload.is_active else "inactive"
         asset_to_invalidate = None
         async with pool.acquire() as conn:
-            asset_row = await conn.fetchrow(
-                "SELECT LOWER(asset) AS asset FROM paper_strategy_configs WHERE id = $1",
-                config_id,
-            )
-            if asset_row is not None:
-                asset_to_invalidate = str(asset_row["asset"]).lower()
-            if payload.indicator_params is not None:
-                params_json = json.dumps(payload.indicator_params.model_dump(exclude_none=True))
-                result = await conn.execute(
-                    "UPDATE paper_strategy_configs "
-                    "SET initial_capital = $1, initial_capital_bucket = $2, "
-                    "    max_capital_bucket = $3, max_entry_price = $4, is_active = $5, "
-                    "    indicator_params = $6, run_status = $7, last_error = NULL "
-                    "WHERE id = $8",
-                    payload.initial_capital, payload.initial_capital_bucket,
-                    payload.max_capital_bucket, payload.max_entry_price, payload.is_active,
-                    params_json, run_status, config_id,
+            async with conn.transaction():
+                config_row = await conn.fetchrow(
+                    "SELECT LOWER(asset) AS asset, indicator_params "
+                    "FROM paper_strategy_configs WHERE id = $1 FOR UPDATE",
+                    config_id,
                 )
-            else:
-                result = await conn.execute(
-                    "UPDATE paper_strategy_configs "
-                    "SET initial_capital = $1, initial_capital_bucket = $2, "
-                    "    max_capital_bucket = $3, max_entry_price = $4, is_active = $5, "
-                    "    run_status = $6, last_error = NULL "
-                    "WHERE id = $7",
-                    payload.initial_capital, payload.initial_capital_bucket,
-                    payload.max_capital_bucket, payload.max_entry_price, payload.is_active,
-                    run_status, config_id,
-                )
-            # asyncpg execute returns status string like "UPDATE 1"
-            if result == "UPDATE 0":
-                raise HTTPException(status_code=404, detail="Config not found")
+                if config_row is None:
+                    raise HTTPException(status_code=404, detail="Config not found")
+                asset_to_invalidate = str(config_row["asset"]).lower()
+                if payload.indicator_params is not None:
+                    stored_params = config_row["indicator_params"]
+                    if isinstance(stored_params, str):
+                        stored_params = json.loads(stored_params)
+                    merged_params = dict(stored_params or {})
+                    incoming = payload.indicator_params.model_dump(exclude_unset=True)
+                    for key, value in incoming.items():
+                        if value is None:
+                            merged_params.pop(key, None)
+                        else:
+                            merged_params[key] = value
+                    params_json = json.dumps(merged_params)
+                    result = await conn.execute(
+                        "UPDATE paper_strategy_configs "
+                        "SET initial_capital = $1, initial_capital_bucket = $2, "
+                        "    max_capital_bucket = $3, max_entry_price = $4, is_active = $5, "
+                        "    indicator_params = $6, run_status = $7, last_error = NULL "
+                        "WHERE id = $8",
+                        payload.initial_capital, payload.initial_capital_bucket,
+                        payload.max_capital_bucket, payload.max_entry_price, payload.is_active,
+                        params_json, run_status, config_id,
+                    )
+                else:
+                    result = await conn.execute(
+                        "UPDATE paper_strategy_configs "
+                        "SET initial_capital = $1, initial_capital_bucket = $2, "
+                        "    max_capital_bucket = $3, max_entry_price = $4, is_active = $5, "
+                        "    run_status = $6, last_error = NULL "
+                        "WHERE id = $7",
+                        payload.initial_capital, payload.initial_capital_bucket,
+                        payload.max_capital_bucket, payload.max_entry_price, payload.is_active,
+                        run_status, config_id,
+                    )
+                if result == "UPDATE 0":
+                    raise HTTPException(status_code=404, detail="Config not found")
         if asset_to_invalidate:
             try:
                 from backtest_engine.live.connection import get_async_redis_client
@@ -614,6 +691,7 @@ async def get_heartbeat():
                 "FROM live_prices GROUP BY source"
             )
             now = datetime.now(timezone.utc)
+            fresh_threshold, stale_threshold = _heartbeat_thresholds()
             status_map = {}
             last_price = None
 
@@ -633,9 +711,9 @@ async def get_heartbeat():
                     max_updated = max_updated.astimezone(timezone.utc)
                 seconds_ago = (now - max_updated).total_seconds()
 
-                if seconds_ago < 30:
+                if seconds_ago < fresh_threshold:
                     feed_status = "fresh"
-                elif seconds_ago < 120:
+                elif seconds_ago < stale_threshold:
                     feed_status = "stale"
                 else:
                     feed_status = "offline"
@@ -897,6 +975,13 @@ async def toggle_config(config_id: int, payload: ConfigToggle):
 
 @router.get("/logs/stream")
 async def stream_logs(request: Request):
+    if not _try_acquire_sse_slot():
+        raise HTTPException(
+            status_code=429,
+            detail="Too many concurrent log streams",
+            headers={"Retry-After": "5"},
+        )
+
     async def log_generator():
         # Send up to the last 100 logs from buffer for immediate context on connect
         last_sent_seq = 0
@@ -923,8 +1008,12 @@ async def stream_logs(request: Request):
                         last_sent_seq = entry["seq"]
             for log in new_logs:
                 yield f"data: {json.dumps(log)}\n\n"
-                
-    return StreamingResponse(log_generator(), media_type="text/event-stream")
+
+    try:
+        return _SseStreamingResponse(log_generator(), media_type="text/event-stream")
+    except Exception:
+        _release_sse_slot()
+        raise
 
 
 @router.get("/performance/metrics")
@@ -1265,66 +1354,100 @@ def create_session_token(username: str, expires: int, secret: str, jti: str | No
     sig = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
     return f"{username}:{expires}:{jti}:{sig}", jti
 
-def verify_session_token(token: str, secret: str) -> tuple[bool, str | None, int | None]:
-    """Returns (valid, username, expires)."""
+def verify_session_token_with_jti(
+    token: str, secret: str
+) -> tuple[bool, str | None, int | None, str | None]:
+    """Verify a signed v2 session token and return (valid, username, expires, jti)."""
     try:
-        parts = token.split(":", 3)
-        if len(parts) == 4:
-            username, expires_str, jti, sig = parts
-        elif len(parts) == 3:
-            # Legacy tokens (pre-jti) — username:expires:sig
-            username, expires_str, sig = parts
-            jti = None
-        else:
-            return False, None, None
+        if not isinstance(token, str) or not token:
+            return False, None, None, None
+        parts = token.rsplit(":", 3)
+        if len(parts) != 4:
+            return False, None, None, None
+        username, expires_str, jti, sig = parts
+        if not username or not expires_str or not jti or not sig:
+            return False, None, None, None
         expires = int(expires_str)
         if expires < time.time():
-            return False, None, None
-        message = f"{username}:{expires_str}"
-        if jti:
-            message += f":{jti}"
-        message = message.encode("utf-8")
+            return False, None, None, None
+        message = f"{username}:{expires_str}:{jti}".encode("utf-8")
         expected_sig = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
         if hmac.compare_digest(sig, expected_sig):
-            return True, username, expires
-        return False, None, None
-    except Exception:
-        return False, None, None
+            return True, username, expires, jti
+        return False, None, None, None
+    except (AttributeError, TypeError, ValueError):
+        return False, None, None, None
+
+
+def verify_session_token(token: str, secret: str) -> tuple[bool, str | None, int | None]:
+    """Returns (valid, username, expires). Legacy tokens without jti are rejected."""
+    valid, username, expires, _ = verify_session_token_with_jti(token, secret)
+    return valid, username, expires
 
 
 SESSION_TTL_SECONDS = 12 * 3600       # 12 hours
 SESSION_REFRESH_WINDOW = 4 * 3600     # Re-sign when less than 4h remain
 SESSION_COOKIE_MAX_AGE = SESSION_TTL_SECONDS
 
+
+class SessionStoreUnavailable(RuntimeError):
+    """Raised when the session revocation store is required but unavailable."""
+
+
+def _session_store_required() -> bool:
+    return _is_production() or bool(
+        os.getenv("REDIS_URL", "").strip() or os.getenv("REDIS_URL_2", "").strip()
+    )
+
+
+async def _get_session_redis_client():
+    try:
+        from backtest_engine.live.connection import get_async_redis_client
+        client = get_async_redis_client()
+    except Exception as exc:
+        if _session_store_required():
+            raise SessionStoreUnavailable("Session revocation store unavailable") from exc
+        return None
+    if client is None and _session_store_required():
+        raise SessionStoreUnavailable("Session revocation store unavailable")
+    return client
+
+
 async def _is_session_revoked(jti: str) -> bool:
-    """Check Redis for a revoked jti."""
+    """Check Redis for a revoked jti; fail closed when the store is configured."""
     if not jti:
         return False
+    client = await _get_session_redis_client()
+    if client is None:
+        return False
     try:
-        from backtest_engine.live.connection import get_async_redis_client
-        redis_client = get_async_redis_client()
-        if redis_client:
+        result = await asyncio.wait_for(
+            client.exists(f"session_revoked:{jti}"), timeout=1.0
+        )
+        return bool(result)
+    except Exception as exc:
+        raise SessionStoreUnavailable("Session revocation check failed") from exc
+
+
+async def _revoke_session(jti: str, ttl: int, *, only_if_new: bool = False) -> bool:
+    """Revoke a jti with residual TTL; with only_if_new, atomically elect one winner."""
+    if not jti or ttl <= 0:
+        return False
+    client = await _get_session_redis_client()
+    if client is None:
+        return False
+    try:
+        if only_if_new:
             result = await asyncio.wait_for(
-                redis_client.exists(f"session_revoked:{jti}"), timeout=1.0
+                client.set(f"session_revoked:{jti}", "1", nx=True, ex=ttl), timeout=1.0
             )
             return bool(result)
-    except Exception:
-        pass
-    return False
-
-async def _revoke_session(jti: str, ttl: int) -> None:
-    """Insert jti into Redis revocation set with residual TTL."""
-    if not jti:
-        return
-    try:
-        from backtest_engine.live.connection import get_async_redis_client
-        redis_client = get_async_redis_client()
-        if redis_client:
-            await asyncio.wait_for(
-                redis_client.setex(f"session_revoked:{jti}", ttl, "1"), timeout=1.0
-            )
-    except Exception as e:
-        logger.warning("[Session] Failed to revoke jti %s: %s", jti, e)
+        await asyncio.wait_for(
+            client.setex(f"session_revoked:{jti}", ttl, "1"), timeout=1.0
+        )
+        return True
+    except Exception as exc:
+        raise SessionStoreUnavailable("Session revocation write failed") from exc
 
 def get_paper_trader_credentials() -> tuple[str, str]:
     user = os.getenv("PAPER_TRADER_USER", "admin")
@@ -1369,32 +1492,50 @@ async def login(request: Request):
     if "application/x-www-form-urlencoded" in content_type:
         is_form = True
         import urllib.parse
-        body_bytes = await request.body()
-        body_str = body_bytes.decode("utf-8")
-        form_data = urllib.parse.parse_qs(body_str)
+        try:
+            body_bytes = await request.body()
+            body_str = body_bytes.decode("utf-8")
+            form_data = urllib.parse.parse_qs(body_str)
+        except (UnicodeDecodeError, ValueError):
+            return JSONResponse(
+                content={"status": "error", "message": "Invalid request body"},
+                status_code=400
+            )
         username = form_data.get("username", [None])[0]
         password = form_data.get("password", [None])[0]
     else:
         try:
             payload = await request.json()
-            username = payload.get("username")
-            password = payload.get("password")
-        except Exception:
+        except (ValueError, UnicodeDecodeError):
             return JSONResponse(
                 content={"status": "error", "message": "Invalid request body"},
                 status_code=400
             )
+        if not isinstance(payload, dict):
+            return JSONResponse(
+                content={"status": "error", "message": "Invalid request body"},
+                status_code=400
+            )
+        username = payload.get("username")
+        password = payload.get("password")
+
+    if not isinstance(username, str) or not isinstance(password, str):
+        return JSONResponse(
+            content={"status": "error", "message": "Invalid request body"},
+            status_code=400
+        )
 
     try:
         expected_user, expected_password = get_paper_trader_credentials()
-    except ValueError as e:
+    except ValueError:
+        logger.exception("[API] Authentication configuration error")
         return JSONResponse(
-            content={"status": "error", "message": str(e)},
+            content={"status": "error", "message": "Authentication service unavailable"},
             status_code=500
         )
 
-    user_ok = hmac.compare_digest(username or "", expected_user)
-    pass_ok = hmac.compare_digest(password or "", expected_password)
+    user_ok = hmac.compare_digest(username.encode("utf-8"), expected_user.encode("utf-8"))
+    pass_ok = hmac.compare_digest(password.encode("utf-8"), expected_password.encode("utf-8"))
     if not (user_ok and pass_ok):
         if is_form:
             return RedirectResponse(url="/login.html?error=true", status_code=303)
@@ -1428,20 +1569,18 @@ async def login(request: Request):
 
 @router.post("/logout")
 async def logout(request: Request):
-    # Extract jti from session token and revoke it
     session_token = request.cookies.get("paper_trader_session")
     if session_token:
-        try:
-            parts = session_token.split(":", 3)
-            if len(parts) >= 3:
-                jti = parts[2] if len(parts) == 4 else None
-                if jti:
-                    token_expires = int(parts[1])
-                    residual_ttl = max(0, token_expires - int(time.time()))
-                    if residual_ttl > 0:
-                        await _revoke_session(jti, residual_ttl)
-        except (ValueError, IndexError):
-            pass
+        valid, _, token_expires, jti = verify_session_token_with_jti(
+            session_token, get_hmac_secret()
+        )
+        if valid and jti and token_expires:
+            residual_ttl = max(0, token_expires - int(time.time()))
+            if residual_ttl > 0:
+                try:
+                    await _revoke_session(jti, residual_ttl)
+                except SessionStoreUnavailable:
+                    logger.warning("[Session] Failed to revoke jti during logout")
 
     response = RedirectResponse(url="/login.html", status_code=303)
     response.delete_cookie(key="paper_trader_session", path="/")

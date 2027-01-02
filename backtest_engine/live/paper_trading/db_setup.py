@@ -11,7 +11,7 @@ except ImportError:
 
 logger = logging.getLogger("papertrader")
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+SCHEMA_VERSION_ASSET_NORMALIZATION = 7
 
 SEED_CONFIGS = [
     {
@@ -419,8 +419,121 @@ def reconcile_allocated_balances(conn: Any) -> None:
                 (allocated_real, source)
             )
 
+def _apply_schema_v7(cur, conn) -> None:
+    """Apply schema v7 once: timestamptz columns, asset casing and canonical indexes."""
+    cur.execute("""
+        DO $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'paper_positions'
+                  AND column_name = 'updated_at'
+                  AND data_type <> 'timestamp with time zone'
+            ) THEN
+                ALTER TABLE paper_positions
+                    ALTER COLUMN updated_at TYPE TIMESTAMP WITH TIME ZONE
+                    USING updated_at AT TIME ZONE 'UTC';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'paper_transactions'
+                  AND column_name = 'timestamp'
+                  AND data_type <> 'timestamp with time zone'
+            ) THEN
+                ALTER TABLE paper_transactions
+                    ALTER COLUMN timestamp TYPE TIMESTAMP WITH TIME ZONE
+                    USING timestamp AT TIME ZONE 'UTC';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'paper_evaluations'
+                  AND column_name = 'timestamp'
+                  AND data_type <> 'timestamp with time zone'
+            ) THEN
+                ALTER TABLE paper_evaluations
+                    ALTER COLUMN timestamp TYPE TIMESTAMP WITH TIME ZONE
+                    USING timestamp AT TIME ZONE 'UTC';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'paper_portfolio_balance'
+                  AND column_name = 'last_updated'
+                  AND data_type <> 'timestamp with time zone'
+            ) THEN
+                ALTER TABLE paper_portfolio_balance
+                    ALTER COLUMN last_updated TYPE TIMESTAMP WITH TIME ZONE
+                    USING last_updated AT TIME ZONE 'UTC';
+            END IF;
+        END $$;
+    """)
+
+    collision_checks = (
+        (
+            "paper_positions",
+            "SELECT LOWER(asset), strategy_name, timeframe, COUNT(*) "
+            "FROM paper_positions "
+            "GROUP BY LOWER(asset), strategy_name, timeframe "
+            "HAVING COUNT(*) > 1 ORDER BY 1, 2, 3 LIMIT 20",
+        ),
+        (
+            "paper_strategy_configs",
+            "SELECT LOWER(asset), strategy_name, timeframe, COUNT(*) "
+            "FROM paper_strategy_configs "
+            "GROUP BY LOWER(asset), strategy_name, timeframe "
+            "HAVING COUNT(*) > 1 ORDER BY 1, 2, 3 LIMIT 20",
+        ),
+    )
+    collisions = {}
+    for table_name, query in collision_checks:
+        cur.execute(query)
+        rows = cur.fetchall()
+        if rows:
+            collisions[table_name] = rows
+    if collisions:
+        conn.rollback()
+        details = "; ".join(
+            f"{table}: {len(rows)} collision(s) ex. {rows[0]}"
+            for table, rows in collisions.items()
+        )
+        raise RuntimeError(
+            "Schema v7 blocked by case-insensitive asset duplicates; "
+            f"manual reconciliation required ({details})"
+        )
+
+    for table_name in (
+        "paper_positions",
+        "paper_strategy_configs",
+        "paper_transactions",
+        "paper_evaluations",
+        "paper_order_intents",
+    ):
+        cur.execute(f"UPDATE {table_name} SET asset = LOWER(asset) WHERE asset <> LOWER(asset)")
+
+    cur.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_paper_positions_lower_asset_strategy_tf
+        ON paper_positions (LOWER(asset), strategy_name, timeframe)
+    """)
+    cur.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_paper_strategy_configs_lower_asset_strategy_tf
+        ON paper_strategy_configs (LOWER(asset), strategy_name, timeframe)
+    """)
+    cur.execute("""
+        INSERT INTO schema_version (version, description)
+        VALUES (%s, %s)
+        ON CONFLICT (version) DO NOTHING
+    """, (
+        SCHEMA_VERSION_ASSET_NORMALIZATION,
+        "Colonnes timestamptz, normalisation minuscule des actifs et index uniques canoniques.",
+    ))
+
+
 def init_db():
-    if not DATABASE_URL:
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url or not database_url.strip():
         logger.info("[DB Setup] DATABASE_URL not set. Skipping setup.")
         return
 
@@ -490,7 +603,7 @@ def init_db():
                         paper_cash_balance NUMERIC NOT NULL DEFAULT 100000 CHECK (paper_cash_balance >= 0),
                         allocated_balance NUMERIC NOT NULL DEFAULT 0,
                         total_nav NUMERIC NOT NULL DEFAULT 100000 CHECK (total_nav >= 0),
-                        last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        last_updated TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
                 
@@ -702,45 +815,40 @@ def init_db():
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_paper_eval_timestamp ON paper_evaluations (timestamp DESC)")
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_paper_eval_strat_asset ON paper_evaluations (strategy_name, asset)")
 
-                # Migrations: Alter timestamp columns to TIMESTAMP WITH TIME ZONE
-                cur.execute("ALTER TABLE paper_positions ALTER COLUMN updated_at TYPE TIMESTAMP WITH TIME ZONE;")
-                cur.execute("ALTER TABLE paper_transactions ALTER COLUMN timestamp TYPE TIMESTAMP WITH TIME ZONE;")
-                cur.execute("ALTER TABLE paper_evaluations ALTER COLUMN timestamp TYPE TIMESTAMP WITH TIME ZONE;")
-                
                 # Migration: Add CHECK constraints to existing tables idempotently
                 cur.execute("""
                     DO $$
                     BEGIN
                         -- For paper_portfolio_balance
-                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'paper_portfolio_balance_cash_check') THEN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'paper_portfolio_balance_cash_check') THEN
                             ALTER TABLE paper_portfolio_balance ADD CONSTRAINT paper_portfolio_balance_cash_check CHECK (paper_cash_balance >= 0);
                         END IF;
-                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'paper_portfolio_balance_nav_check') THEN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'paper_portfolio_balance_nav_check') THEN
                             ALTER TABLE paper_portfolio_balance ADD CONSTRAINT paper_portfolio_balance_nav_check CHECK (total_nav >= 0);
                         END IF;
 
                         -- For paper_positions
-                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'paper_positions_qty_check') THEN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'paper_positions_qty_check') THEN
                             ALTER TABLE paper_positions ADD CONSTRAINT paper_positions_qty_check CHECK (qty > 0);
                         END IF;
-                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'paper_positions_entry_price_check') THEN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'paper_positions_entry_price_check') THEN
                             ALTER TABLE paper_positions ADD CONSTRAINT paper_positions_entry_price_check CHECK (entry_price > 0);
                         END IF;
-                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'paper_positions_current_price_check') THEN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'paper_positions_current_price_check') THEN
                             ALTER TABLE paper_positions ADD CONSTRAINT paper_positions_current_price_check CHECK (current_price >= 0);
                         END IF;
 
                         -- For paper_transactions
-                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'paper_transactions_action_check') THEN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'paper_transactions_action_check') THEN
                             ALTER TABLE paper_transactions ADD CONSTRAINT paper_transactions_action_check CHECK (UPPER(action) IN ('BUY', 'SELL'));
                         END IF;
-                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'paper_transactions_qty_check') THEN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'paper_transactions_qty_check') THEN
                             ALTER TABLE paper_transactions ADD CONSTRAINT paper_transactions_qty_check CHECK (qty > 0);
                         END IF;
-                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'paper_transactions_price_check') THEN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'paper_transactions_price_check') THEN
                             ALTER TABLE paper_transactions ADD CONSTRAINT paper_transactions_price_check CHECK (price > 0);
                         END IF;
-                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'paper_transactions_value_check') THEN
+                        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = 'paper_transactions_value_check') THEN
                             ALTER TABLE paper_transactions ADD CONSTRAINT paper_transactions_value_check CHECK (total_value > 0);
                         END IF;
                     END $$;
@@ -764,16 +872,32 @@ def init_db():
                     ADD COLUMN IF NOT EXISTS warmup_progress JSONB DEFAULT NULL
                 """)
 
-                # Seed the strategy configs
-                for config in SEED_CONFIGS:
-                    params_json = json.dumps(config.get('indicator_params', {}))
-                    kelly_weight = config.get('kelly_weight', 0.1)
-                    cur.execute("""
-                        INSERT INTO paper_strategy_configs (strategy_name, asset, timeframe, kelly_weight, indicator_params)
-                        VALUES (%s, %s, %s, %s, %s)
-                        ON CONFLICT (strategy_name, asset, timeframe) 
-                        DO NOTHING
-                    """, (config['strategy'], config['asset'], config['timeframe'], kelly_weight, params_json))
+                # Version 7 must run before seeding/backfill so legacy mixed-case rows normalize first
+                cur.execute(
+                    "SELECT EXISTS (SELECT 1 FROM schema_version WHERE version = %s)",
+                    (SCHEMA_VERSION_ASSET_NORMALIZATION,),
+                )
+                v7_applied = cur.fetchone()[0]
+                if not v7_applied:
+                    _apply_schema_v7(cur, conn)
+
+                # Seed strategy configs after normalization so mixed-case legacy rows do not duplicate
+                seed_rows = [
+                    (
+                        config["strategy"],
+                        config["asset"].strip().lower(),
+                        config["timeframe"],
+                        config.get("kelly_weight", 0.1),
+                        json.dumps(config.get("indicator_params", {})),
+                    )
+                    for config in SEED_CONFIGS
+                ]
+                cur.executemany("""
+                    INSERT INTO paper_strategy_configs (strategy_name, asset, timeframe, kelly_weight, indicator_params)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (strategy_name, asset, timeframe)
+                    DO NOTHING
+                """, seed_rows)
 
                 # 8. Backfill/Repair timeframe from strategy configs for existing positions
                 if not v2_applied:

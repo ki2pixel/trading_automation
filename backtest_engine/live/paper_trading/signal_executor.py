@@ -33,6 +33,7 @@ logger = logging.getLogger("papertrader")
 EVAL_WORKERS_ENV = "PAPER_TRADER_EVAL_WORKERS"
 DEFAULT_EVAL_WORKERS = 1
 _STRATEGY_CACHE_MAX_ENTRIES = 128
+EVAL_BUFFER_MAX_SIZE = 5000
 
 
 def resolve_eval_workers() -> int:
@@ -414,9 +415,10 @@ class SignalExecutor:
         ))
 
     def _flush_evaluations(self, conn: Any) -> None:
-        """Batch-insert all accumulated evaluation log entries (A-02)."""
+        """Batch-insert accumulated evaluation logs without losing them on failure."""
         if not self._eval_buffer:
             return
+        pending = list(self._eval_buffer)
         try:
             with conn.cursor() as cur:
                 cur.executemany("""
@@ -424,17 +426,24 @@ class SignalExecutor:
                         strategy_name, asset, timeframe, price, signal_type,
                         signal_triggered, status, fail_reason, details, timestamp
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-                """, self._eval_buffer)
+                """, pending)
             conn.commit()
-            logger.debug("[PaperTrader] Flushed %d evaluation entries in batch.", len(self._eval_buffer))
-            self._eval_buffer.clear()
-        except psycopg2.Error as e:
+            logger.debug("[PaperTrader] Flushed %d evaluation entries in batch.", len(pending))
+            del self._eval_buffer[:len(pending)]
+        except psycopg2.Error:
             logger.exception("[PaperTrader] Error batch-flushing evaluations")
             try:
                 conn.rollback()
             except psycopg2.Error:
                 pass
-            self._eval_buffer.clear()
+            overflow = len(self._eval_buffer) - EVAL_BUFFER_MAX_SIZE
+            if overflow > 0:
+                del self._eval_buffer[:overflow]
+                logger.warning(
+                    "[PaperTrader] Evaluation buffer capped at %d entries; dropped %d oldest entries.",
+                    EVAL_BUFFER_MAX_SIZE,
+                    overflow,
+                )
 
     def reconcile_allocated_balances(self, conn: Any = None) -> None:
         """
@@ -825,6 +834,22 @@ class SignalExecutor:
         return True
 
     def evaluate_and_execute_strategies(self, conn: Any) -> None:
+        """Run one evaluation cycle and always attempt to flush buffered logs."""
+        try:
+            self._evaluate_and_execute_strategies_impl(conn)
+        except BaseException:
+            try:
+                conn.rollback()
+            except psycopg2.Error:
+                logger.exception("[PaperTrader] Rollback failed while handling evaluation cycle error")
+            raise
+        finally:
+            try:
+                self._flush_evaluations(conn)
+            except Exception:
+                logger.exception("[PaperTrader] Error flushing evaluations during cycle finalization")
+
+    def _evaluate_and_execute_strategies_impl(self, conn: Any) -> None:
         """
         Evaluate active strategy configurations on recent price history and execute trade signals.
 
@@ -1996,9 +2021,6 @@ class SignalExecutor:
                                 "current_pnl": float((current_price - entry_price) * qty)
                             }
                         )
-
-        # A-02: flush accumulated evaluation logs in a single batch
-        self._flush_evaluations(conn)
 
         # P3: Batch flush all deferred paper_strategy_configs status updates
         if _status_updates:

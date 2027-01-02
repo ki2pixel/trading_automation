@@ -109,7 +109,15 @@ if is_testing and not PAPER_TRADER_PASSWORD:
     PAPER_TRADER_PASSWORD = "test_password"
 
 # HMAC Secret for session token signing and verify helpers from api router
-from backtest_engine.live.paper_trading.api import create_session_token, verify_session_token, get_hmac_secret
+from backtest_engine.live.paper_trading.api import (
+    create_session_token,
+    verify_session_token,
+    verify_session_token_with_jti,
+    get_hmac_secret,
+    _is_session_revoked,
+    _revoke_session,
+    SessionStoreUnavailable,
+)
 from backtest_engine.live.paper_trading.api import SESSION_TTL_SECONDS, SESSION_REFRESH_WINDOW
 HMAC_SECRET = get_hmac_secret()
 
@@ -129,45 +137,21 @@ class CookieSessionAuthMiddleware(BaseHTTPMiddleware):
         username = None
         token_expires = None
         jti = None
-        new_token = None
 
         if session_token:
-            valid, username, token_expires = verify_session_token(session_token, get_hmac_secret())
+            valid, username, token_expires, jti = verify_session_token_with_jti(
+                session_token, get_hmac_secret()
+            )
             if valid:
-                # Extract jti from token for revocation check
                 try:
-                    parts = session_token.split(":", 3)
-                    if len(parts) >= 4:
-                        jti = parts[2]
-                except Exception:
-                    pass
-
-                authenticated = True
-
-        # Check Redis revocation
-        if authenticated and jti and token_expires:
-            try:
-                from backtest_engine.live.connection import get_async_redis_client
-                redis_client = get_async_redis_client()
-                if redis_client:
-                    revoked = await asyncio.wait_for(
-                        redis_client.exists(f"session_revoked:{jti}"), timeout=1.0
+                    revoked = await _is_session_revoked(jti)
+                except SessionStoreUnavailable:
+                    logger.error("[Session] Revocation store unavailable; rejecting request.")
+                    return JSONResponse(
+                        content={"detail": "Authentication service unavailable"},
+                        status_code=503,
                     )
-                    if revoked:
-                        authenticated = False
-            except Exception:
-                pass  # Fail open if Redis is down
-
-        # Sliding window: re-sign if within refresh window
-        if authenticated and token_expires and username:
-            remaining = token_expires - int(time.time())
-            if 0 < remaining < SESSION_REFRESH_WINDOW:
-                new_expires = int(time.time()) + SESSION_TTL_SECONDS
-                new_token, _ = create_session_token(username, new_expires, get_hmac_secret())
-                request.state._pending_auth_cookie = {
-                    "token": new_token,
-                    "expires": new_expires,
-                }
+                authenticated = not revoked
 
         if not authenticated:
             # For API requests, return JSON 401
@@ -184,21 +168,37 @@ class CookieSessionAuthMiddleware(BaseHTTPMiddleware):
 
         response = await call_next(request)
 
-        # Set re-signed cookie if sliding window was triggered
-        cookie_data = getattr(request.state, "_pending_auth_cookie", None)
-        if cookie_data:
-            is_prod = os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("RENDER") is not None
-            response.set_cookie(
-                key="paper_trader_session",
-                value=cookie_data["token"],
-                max_age=SESSION_TTL_SECONDS,
-                expires=cookie_data["expires"],
-                path="/",
-                domain=None,
-                secure=is_prod,
-                httponly=True,
-                samesite="strict"
-            )
+        # Sliding rotation: atomically revoke the old jti, then emit a fresh token.
+        if authenticated and token_expires and username and jti and response.status_code < 500:
+            remaining = token_expires - int(time.time())
+            if 0 < remaining < SESSION_REFRESH_WINDOW:
+                new_expires = int(time.time()) + SESSION_TTL_SECONDS
+                new_token, _ = create_session_token(
+                    username, new_expires, get_hmac_secret()
+                )
+                try:
+                    rotated = await _revoke_session(
+                        jti, remaining, only_if_new=True
+                    )
+                except SessionStoreUnavailable:
+                    logger.error("[Session] Rotation revocation unavailable; rejecting request.")
+                    return JSONResponse(
+                        content={"detail": "Authentication service unavailable"},
+                        status_code=503,
+                    )
+                if rotated:
+                    is_prod = os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("RENDER") is not None
+                    response.set_cookie(
+                        key="paper_trader_session",
+                        value=new_token,
+                        max_age=SESSION_TTL_SECONDS,
+                        expires=new_expires,
+                        path="/",
+                        domain=None,
+                        secure=is_prod,
+                        httponly=True,
+                        samesite="strict"
+                    )
 
         return response
 
@@ -426,6 +426,25 @@ background_task = None
 keepalive_task = None
 kill_switch_listener = None
 
+
+async def _stop_background_task(task: asyncio.Task, name: str, timeout: float) -> None:
+    """Cancel a background task without letting shutdown hang indefinitely."""
+    task.cancel()
+    done, pending = await asyncio.wait({task}, timeout=timeout)
+    if pending:
+        logger.warning("[PaperTrader] %s did not stop within %.1fs.", name, timeout)
+        return
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error(
+            "[PaperTrader] %s failed during shutdown (%s).",
+            name,
+            type(exc).__name__,
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global background_task, keepalive_task, engine, kill_switch_listener
@@ -472,27 +491,22 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown: close asyncpg pool first (API endpoints stop using it)
-    await close_async_pool()
+    # Shutdown: stop producers before closing shared resources.
+    if engine is not None:
+        engine.stop()
+
+    if background_task is not None:
+        await _stop_background_task(background_task, "Background engine task", 10.0)
+        logger.info("[PaperTrader] Stopped background async engine task.")
+
+    if keepalive_task is not None:
+        await _stop_background_task(keepalive_task, "Keep-alive task", 5.0)
+        logger.info("[PaperTrader] Stopped background async PostgreSQL keep-alive task.")
 
     if kill_switch_listener is not None:
         await kill_switch_listener.stop()
 
-    if engine is not None:
-        engine.stop()
-    if keepalive_task is not None:
-        keepalive_task.cancel()
-        try:
-            await keepalive_task
-        except asyncio.CancelledError:
-            pass
-        logger.info("[PaperTrader] Stopped background async PostgreSQL keep-alive task.")
-    if background_task is not None:
-        try:
-            await background_task
-        except asyncio.CancelledError:
-            pass
-    logger.info("[PaperTrader] Stopped background async engine task.")
+    await close_async_pool()
 
 
 # Initialize app

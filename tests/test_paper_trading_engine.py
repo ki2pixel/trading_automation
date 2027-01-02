@@ -91,9 +91,14 @@ class TestPaperTradingEngine:
     def test_api_config_update(self, mock_get_pool):
         # Mock asyncpg pool chain: pool.acquire() -> conn.execute()
         mock_conn = AsyncMock()
+        mock_conn.fetchrow = AsyncMock(return_value={"asset": "AAPL", "indicator_params": {}})
         mock_conn.execute = AsyncMock(return_value="UPDATE 1")
         mock_conn.__aenter__ = AsyncMock(return_value=mock_conn)
         mock_conn.__aexit__ = AsyncMock(return_value=False)
+        mock_tx = AsyncMock()
+        mock_tx.__aenter__ = AsyncMock(return_value=None)
+        mock_tx.__aexit__ = AsyncMock(return_value=False)
+        mock_conn.transaction = MagicMock(return_value=mock_tx)
 
         mock_pool = AsyncMock()
         mock_pool.acquire = MagicMock(return_value=mock_conn)
