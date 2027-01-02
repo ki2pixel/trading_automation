@@ -488,24 +488,89 @@ def test_api_database_error_returns_500(mock_get_pool):
     assert "db down" not in response.text
 
 
-def test_frontend_declares_three_performance_cards_and_api_wiring():
-    # Given: les fichiers statiques du dashboard paper trading
-    static_dir = Path(__file__).resolve().parents[1] / "backtest_engine/live/paper_trading/static"
-    html = (static_dir / "index.html").read_text(encoding="utf-8")
-    api_js = (static_dir / "js/api.js").read_text(encoding="utf-8")
-    dashboard_js = (static_dir / "js/modules/dashboard.js").read_text(encoding="utf-8")
-    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+def test_frontend_performance_cards_and_since_picker_behavior(tmp_path):
+    # Given: le vrai module dashboard.js monté sur un DOM simulé (remplace le contrôle statique de sous-chaînes)
+    import json
+    import subprocess
 
-    # When/Then: les 3 cartes, le champ date et le nouvel endpoint sont câblés
+    repo_root = Path(__file__).resolve().parents[1]
+    static_dir = repo_root / "backtest_engine/live/paper_trading/static"
+    helper_path = repo_root / "tests/js/dom_stub.mjs"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
     for element_id in (
+        "kpi-t212-pnl",
         "kpi-t212-realized-pnl",
         "kpi-t212-total-pnl",
         "kpi-t212-performance",
         "performance-since",
     ):
         assert f'id="{element_id}"' in html
-    assert "/api/portfolio/performance" in api_js
-    assert "since=" in api_js
-    assert "getPortfolioPerformance" in dashboard_js
-    assert "initPerformanceDatePicker" in dashboard_js
-    assert "initPerformanceDatePicker" in app_js
+
+    script = (
+        f"import {{ createDom, fakeResponse, installWindow }} from {json.dumps(helper_path.as_uri())};\n"
+        f"const STATIC = {json.dumps(static_dir.as_uri())};\n"
+        r"""
+import assert from 'node:assert/strict';
+
+const dom = createDom({
+    'performance-since': { tag: 'input' },
+    'kpi-t212-nav': { tag: 'div' },
+    'kpi-t212-cash': { tag: 'div' },
+    'kpi-t212-allocated': { tag: 'div' },
+    'kpi-t212-pnl': { tag: 'div' },
+    'kpi-t212-realized-pnl': { tag: 'div' },
+    'kpi-t212-total-pnl': { tag: 'div' },
+    'kpi-t212-performance': { tag: 'div' },
+    'kpi-t212-total-pnl-detail': { tag: 'div' },
+    'kpi-t212-performance-detail': { tag: 'div' },
+    'toast-container': { tag: 'div' },
+});
+globalThis.document = dom.document;
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {};
+
+const requestedUrls = [];
+const stored = new Map();
+const win = installWindow(async (url) => {
+    requestedUrls.push(url);
+    if (url === '/api/portfolio') {
+        return fakeResponse({ trading212: { total_nav: 1100, cash_balance: 500, allocated_balance: 600 } });
+    }
+    if (url.startsWith('/api/portfolio/performance')) {
+        return fakeResponse({
+            realized_pnl: 25.5,
+            open_pnl: 74.5,
+            total_pnl: 100,
+            performance_pct: 10,
+            reference_since: '2026-09-15',
+            reference_capital: 1000,
+        });
+    }
+    return fakeResponse({});
+}, '/');
+win.localStorage = {
+    getItem(k) { return stored.has(k) ? stored.get(k) : null; },
+    setItem(k, v) { stored.set(k, String(v)); },
+    removeItem(k) { stored.delete(k); },
+};
+
+const dashboard = await import(`${STATIC}/js/modules/dashboard.js`);
+dashboard.initPerformanceDatePicker();
+await dashboard.fetchPortfolio();
+assert.equal(dom.ensure('kpi-t212-realized-pnl').textContent, '€25.50');
+assert.equal(dom.ensure('kpi-t212-pnl').textContent, '€74.50');
+assert.equal(dom.ensure('kpi-t212-total-pnl').textContent, '€100.00');
+assert.equal(dom.ensure('kpi-t212-performance').textContent, '+10.00%');
+
+const input = dom.ensure('performance-since');
+input.value = '2026-09-15';
+await input.dispatchEvent('change');
+assert.equal(stored.get('paperTraderPerformanceSince'), '2026-09-15');
+assert.ok(requestedUrls.some((url) => url.includes('/api/portfolio/performance?since=2026-09-15')));
+"""
+    )
+    case_file = tmp_path / "perf_case.mjs"
+    case_file.write_text(script, encoding="utf-8")
+    result = subprocess.run(["node", str(case_file)], capture_output=True, text=True, timeout=30)
+    # When/Then: le câblage réel met à jour les 4 KPI, localStorage et la query since=
+    assert result.returncode == 0, f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"

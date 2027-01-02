@@ -17,7 +17,6 @@ const CHART_BORDER_COLOR = 'rgba(255, 255, 255, 0.08)';
 
 export function invalidateChartCache() {
     cachedTransactionsByAsset.clear();
-    currentAsset = null;
 }
 
 function destroyChart() {
@@ -260,9 +259,19 @@ export async function loadChart(ticker, forceRefresh = false) {
             createChart(chartContainer, ticker);
         }
 
+        let candleStart = candlesData[0].time;
+        let candleEnd = candlesData[0].time;
+        for (const candle of candlesData) {
+            if (candle.time < candleStart) candleStart = candle.time;
+            if (candle.time > candleEnd) candleEnd = candle.time;
+        }
+        const alignCurve = (curve) => curve.filter(
+            (point) => point.time >= candleStart && point.time <= candleEnd
+        );
+
         candleSeries.setData(candlesData);
-        equitySeries.setData(perfData.strategy_curve);
-        bhSeries.setData(perfData.buy_hold_curve);
+        equitySeries.setData(alignCurve(perfData.strategy_curve));
+        bhSeries.setData(alignCurve(perfData.buy_hold_curve));
         chartHasRenderedData = true;
 
         // Render KPI metrics cards
@@ -294,6 +303,7 @@ export async function loadChart(ticker, forceRefresh = false) {
             const txTimeSecs = Math.floor(new Date(tx.timestamp).getTime() / 1000);
             if (!Number.isFinite(txTimeSecs)) return;
             const candleMinSecs = Math.floor(txTimeSecs / 60) * 60; // align to minute candle
+            if (candleMinSecs < candleStart || candleMinSecs > candleEnd) return;
 
             if (tx.action === 'BUY') {
                 markers.push({
@@ -316,17 +326,8 @@ export async function loadChart(ticker, forceRefresh = false) {
 
         markers.sort((a, b) => a.time - b.time);
 
-        // Deduplicate markers on matching timestamps
-        const uniqueMarkers = [];
-        const seenTimes = new Set();
-        markers.forEach(m => {
-            if (!seenTimes.has(m.time)) {
-                seenTimes.add(m.time);
-                uniqueMarkers.push(m);
-            }
-        });
-
-        candleSeries.setMarkers(uniqueMarkers);
+        // Lightweight Charts v4 supports multiple sorted markers at the same timestamp.
+        candleSeries.setMarkers(markers);
     } catch (e) {
         if (requestId !== chartRequestId) return;
         console.error(`[Chart] Error in stage '${loadStage}' for ${ticker}:`, e);

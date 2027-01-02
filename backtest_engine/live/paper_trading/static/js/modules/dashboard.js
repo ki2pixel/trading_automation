@@ -11,6 +11,8 @@ import {
 import { 
     formatCurrency, 
     formatPercent, 
+    formatSignedPercentValue,
+    normalizeFinancialValue,
     showToast, 
     showError, 
     setButtonLoading 
@@ -27,23 +29,30 @@ let lastPriceTime = null;
 
 const PERFORMANCE_MIN_DATE = '2026-07-26';
 const PERFORMANCE_STORAGE_KEY = 'paperTraderPerformanceSince';
+const PERFORMANCE_TIME_ZONE = 'Europe/Paris';
+const PARIS_DATE_FORMATTER = new Intl.DateTimeFormat('en-US', {
+    timeZone: PERFORMANCE_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+});
 
 const todayIsoDate = () => {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = String(now.getMonth() + 1).padStart(2, '0');
-    const day = String(now.getDate()).padStart(2, '0');
+    const parts = PARIS_DATE_FORMATTER.formatToParts(new Date());
+    const year = parts.find((part) => part.type === 'year')?.value;
+    const month = parts.find((part) => part.type === 'month')?.value;
+    const day = parts.find((part) => part.type === 'day')?.value;
     return `${year}-${month}-${day}`;
 };
 
 const isValidPerformanceDate = (value) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
     const [year, month, day] = value.split('-').map(Number);
-    const parsed = new Date(year, month - 1, day);
+    const parsed = new Date(Date.UTC(year, month - 1, day));
     if (
-        parsed.getFullYear() !== year ||
-        parsed.getMonth() !== month - 1 ||
-        parsed.getDate() !== day
+        parsed.getUTCFullYear() !== year ||
+        parsed.getUTCMonth() !== month - 1 ||
+        parsed.getUTCDate() !== day
     ) {
         return false;
     }
@@ -60,41 +69,50 @@ try {
     console.error('Error reading stored performance date', e);
 }
 
+const restoreModalFocus = (modal) => {
+    if (modal && typeof modal.restoreFocus === 'function') {
+        modal.restoreFocus();
+        return;
+    }
+    if (modal && modal.triggerElement && typeof modal.triggerElement.focus === 'function') {
+        modal.triggerElement.focus();
+    }
+};
+
 // Modal Accessibility Helper
 export const setupModalAccessibility = (modal, closeSelectors, firstFocusSelector) => {
     if (!modal) return;
     
     modal.setAttribute('role', 'dialog');
     modal.setAttribute('aria-modal', 'true');
+
+    const isModalOpen = () => Boolean(modal.style.display && modal.style.display !== 'none');
+
+    const closeModal = () => {
+        modal.style.display = 'none';
+        restoreModalFocus(modal);
+    };
     
     const closeBtns = modal.querySelectorAll(closeSelectors);
     closeBtns.forEach(btn => {
         btn.setAttribute('aria-label', 'Close modal');
-        btn.addEventListener('click', () => {
-            modal.style.display = 'none';
-            if (modal.triggerElement) {
-                modal.triggerElement.focus();
-            }
-        });
+        btn.addEventListener('click', closeModal);
     });
 
     modal.addEventListener('click', (e) => {
         if (e.target === modal) {
-            modal.style.display = 'none';
-            if (modal.triggerElement) {
-                modal.triggerElement.focus();
-            }
+            closeModal();
+        }
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && isModalOpen()) {
+            e.preventDefault();
+            closeModal();
         }
     });
 
     modal.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') {
-            modal.style.display = 'none';
-            if (modal.triggerElement) {
-                modal.triggerElement.focus();
-            }
-        }
-        
         if (e.key === 'Tab') {
             const focusableElements = modal.querySelectorAll(
                 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
@@ -123,23 +141,21 @@ export const setupModalAccessibility = (modal, closeSelectors, firstFocusSelecto
 const setSignedCurrency = (elementId, value) => {
     const el = document.getElementById(elementId);
     if (!el) return;
-    el.textContent = formatCurrency(value);
+    const normalized = normalizeFinancialValue(value);
+    el.textContent = formatCurrency(normalized);
     el.classList.remove('positive', 'negative');
-    if (value > 0) el.classList.add('positive');
-    else if (value < 0) el.classList.add('negative');
+    if (normalized !== null && normalized > 0) el.classList.add('positive');
+    else if (normalized !== null && normalized < 0) el.classList.add('negative');
 };
 
 const setSignedPercent = (elementId, value) => {
     const el = document.getElementById(elementId);
     if (!el) return;
-    const formatted = new Intl.NumberFormat('en-US', {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2
-    }).format(Math.abs(value));
-    el.textContent = `${value > 0 ? '+' : value < 0 ? '-' : ''}${formatted}%`;
+    const { text, normalized } = formatSignedPercentValue(value);
+    el.textContent = text;
     el.classList.remove('positive', 'negative');
-    if (value > 0) el.classList.add('positive');
-    else if (value < 0) el.classList.add('negative');
+    if (normalized !== null && normalized > 0) el.classList.add('positive');
+    else if (normalized !== null && normalized < 0) el.classList.add('negative');
 };
 
 const renderPortfolioPerformance = (performance) => {
@@ -151,6 +167,7 @@ const renderPortfolioPerformance = (performance) => {
 
     setSignedCurrency('kpi-t212-realized-pnl', realized);
     setSignedCurrency('kpi-t212-total-pnl', total);
+    setSignedCurrency('kpi-t212-pnl', performance.open_pnl);
     setSignedPercent('kpi-t212-performance', pct);
 
     const totalDetail = document.getElementById('kpi-t212-total-pnl-detail');
@@ -167,16 +184,53 @@ const renderPortfolioPerformance = (performance) => {
     }
 };
 
+let portfolioRequestId = 0;
+
 export const initPerformanceDatePicker = () => {
     const input = document.getElementById('performance-since');
     if (!input) return;
 
+    const refreshMaxDate = () => {
+        const today = todayIsoDate();
+        if (input.max !== today) input.max = today;
+        return today;
+    };
+
     input.min = PERFORMANCE_MIN_DATE;
-    input.max = todayIsoDate();
+    refreshMaxDate();
     input.value = performanceSince || PERFORMANCE_MIN_DATE;
+
+    let midnightTimerId = null;
+    const scheduleMidnightRefresh = () => {
+        if (midnightTimerId !== null) clearTimeout(midnightTimerId);
+        const now = new Date();
+        const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: PERFORMANCE_TIME_ZONE,
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hourCycle: 'h23'
+        }).formatToParts(now);
+        const hour = Number(parts.find((part) => part.type === 'hour')?.value || 0);
+        const minute = Number(parts.find((part) => part.type === 'minute')?.value || 0);
+        const second = Number(parts.find((part) => part.type === 'second')?.value || 0);
+        const elapsedMs = ((hour * 60 + minute) * 60 + second) * 1000;
+        const delayMs = Math.min(Math.max(1000, 86400000 - elapsedMs + 1000), 2147483647);
+        midnightTimerId = setTimeout(() => {
+            refreshMaxDate();
+            scheduleMidnightRefresh();
+        }, delayMs);
+    };
+
+    input.addEventListener('focus', refreshMaxDate);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshMaxDate();
+    });
+    scheduleMidnightRefresh();
 
     input.addEventListener('change', async () => {
         const value = input.value;
+        refreshMaxDate();
         if (!value) {
             performanceSince = null;
             try {
@@ -209,6 +263,7 @@ export const initPerformanceDatePicker = () => {
 };
 
 export const fetchPortfolio = async () => {
+    const requestId = ++portfolioRequestId;
     try {
         const [data, performance] = await Promise.all([
             getPortfolio(),
@@ -217,6 +272,7 @@ export const fetchPortfolio = async () => {
                 return null;
             })
         ]);
+        if (requestId !== portfolioRequestId) return;
         
         // Stocks (Trading 212)
         const t212 = data.trading212 || { total_nav: 0, cash_balance: 0, allocated_balance: 0 };
@@ -228,7 +284,11 @@ export const fetchPortfolio = async () => {
         if (allocatedEl) allocatedEl.textContent = formatCurrency(t212.allocated_balance);
 
         renderPortfolioPerformance(performance);
-    } catch (e) { console.error('Error rendering portfolio', e); }
+    } catch (e) {
+        if (requestId === portfolioRequestId) {
+            console.error('Error rendering portfolio', e);
+        }
+    }
 };
 
 export const fetchPositions = async () => {
@@ -237,7 +297,6 @@ export const fetchPositions = async () => {
         const tbody = document.getElementById('positions-body');
         if (!tbody) return;
         tbody.innerHTML = '';
-        let totalT212Pnl = 0;
 
         if (data.length === 0) {
             const tr = document.createElement('tr');
@@ -250,9 +309,9 @@ export const fetchPositions = async () => {
             tbody.appendChild(tr);
         } else {
             data.forEach(pos => {
-                totalT212Pnl += pos.pnl;
                 const pnlStr = formatCurrency(pos.pnl);
-                const pnlClass = pos.pnl >= 0 ? 'positive' : 'negative';
+                const normalizedPnl = normalizeFinancialValue(pos.pnl);
+                const pnlClass = normalizedPnl === null || normalizedPnl >= 0 ? 'positive' : 'negative';
                 
                 const tr = document.createElement('tr');
                 
@@ -285,13 +344,6 @@ export const fetchPositions = async () => {
 
                 tbody.appendChild(tr);
             });
-        }
-
-        const t212PnlEl = document.getElementById('kpi-t212-pnl');
-        if (t212PnlEl) {
-            totalT212Pnl = Math.round(totalT212Pnl * 100) / 100;
-            t212PnlEl.textContent = formatCurrency(totalT212Pnl);
-            t212PnlEl.className = 'kpi-value ' + (totalT212Pnl >= 0 ? 'positive' : 'negative');
         }
     } catch (e) { console.error('Error rendering positions', e); }
 };

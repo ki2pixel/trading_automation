@@ -134,26 +134,22 @@ document.addEventListener('DOMContentLoaded', () => {
     
     if (txPrev) {
         txPrev.addEventListener('click', () => {
-            goPrevTxPage();
-            fetchTransactions();
+            if (goPrevTxPage()) fetchTransactions();
         });
     }
     if (txNext) {
         txNext.addEventListener('click', () => {
-            goNextTxPage();
-            fetchTransactions();
+            if (goNextTxPage()) fetchTransactions();
         });
     }
     if (evalPrev) {
         evalPrev.addEventListener('click', () => {
-            goPrevEvalPage();
-            fetchEvaluations();
+            if (goPrevEvalPage()) fetchEvaluations();
         });
     }
     if (evalNext) {
         evalNext.addEventListener('click', () => {
-            goNextEvalPage();
-            fetchEvaluations();
+            if (goNextEvalPage()) fetchEvaluations();
         });
     }
 

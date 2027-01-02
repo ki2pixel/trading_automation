@@ -1,6 +1,6 @@
 # Architecture du Moteur de Paper Trading et Ingestion Live
 
-**TL;DR**: Le système d'exécution s'appuie sur une séparation stricte entre l'ingestion temps réel des prix (écrite dans Redis/PostgreSQL) et la boucle d'évaluation synchrone du moteur de trading; cela permet de simuler avec précision et résilience un portefeuille Trading 212 unique.
+**TL;DR**: Le système d'exécution s'appuie sur une séparation stricte entre l'ingestion temps réel des prix (écrite dans Redis/PostgreSQL) et une double boucle asynchrone découplée dans le moteur de trading (NAV/nettoyage toutes les 30 s, évaluation des stratégies toutes les 60 s) ; cela permet de simuler avec précision et résilience un portefeuille Trading 212 unique.
 
 Vous développez des stratégies quantitatives complexes en local. Vos backtests affichent des performances exceptionnelles sur l'historique de données. Vous décidez alors de sauter le pas vers le marché réel. Vous configurez un script simple qui boucle sur des requêtes HTTP pour acheter ou vendre en direct, et vous vous heurtez immédiatement à de multiples murs: latences d'API, coupures de réseau, ordres rejetés pour fractionnement non géré ou capital insuffisant; c'est le "baptême du feu" de la production.
 
@@ -46,10 +46,10 @@ Le système d'exécution gère un portefeuille unique alimenté par les flux de 
                                              v
                           +-----------------------------------+
                           |    run_paper_trader.py (Engine)   |
-                          |  - Polling cycle 60 secondes      |
-                          |  - Update NAV & Prices            |
-                          |  - Run vectorbt strategy logic    |
-                          |  - Evaluate exit rules            |
+                          |  - Boucle rapide 30 s (NAV, etc.) |
+                          |  - Boucle évaluation 60 s         |
+                          |  - Runners de stratégies (sans    |
+                          |    vectorbt en live)              |
                           +-----------------------------------+
                                              |
                                              v
@@ -66,7 +66,9 @@ Ce processus indépendant est chargé de collecter la donnée brute. Il tourne e
 - La table `live_candles_1m` qui stocke les bougies historiques consolidées de 1 minute.
 
 ### 2. Évaluation et décision (`run_paper_trader.py`)
-Le moteur principal (`PaperTradingEngine`) exécute un cycle périodique (boucle synchrone toutes les 60 secondes):
+Le moteur principal (`PaperTradingEngine`) exécute une **double boucle asynchrone découplée** via `start_loop_async(fast_interval=30, eval_interval=60)`. Chaque cycle métier bloquant est délégué à `asyncio.to_thread` :
+- **Boucle rapide (30 s)** : calcul du NAV et opérations d'entretien (nettoyage/purge périodique).
+- **Boucle d'évaluation (60 s par défaut)** : évaluation des stratégies et des règles de sortie. `run_paper_trader.py` transmet `PAPER_TRADER_POLLING_INTERVAL` via `interval_seconds`, ce qui pilote uniquement `eval_interval` ; `fast_interval` reste à 30 s.
 - **Calcul du NAV**: Il calcule la valeur liquidative totale du portefeuille en sommant le solde disponible (cash) et la valorisation des positions ouvertes (basée sur les prix du cache Redis, avec repli sur Postgres).
 - **Consolidation temporelle**: `SignalExecutor._build_candle_fetch_query()` charge en une requête SQL groupée la fenêtre dynamique de bougies 1m propre à chaque actif (`NOW() - make_interval(mins => ...)`, via `ANY(%s)` ou CTE `unnest` si les fenêtres diffèrent), les rééchantillonne au timeframe cible et exécute la logique de détection de signaux.
 - **Vérification des sorties**: en parallèle des signaux bruts des indicateurs, le moteur maintient un cache `_broker_simulators` d'instances `BrokerSimulator` pour évaluer les règles de sortie avancées (brackets nets, trailing stops, safety stops).
@@ -143,8 +145,8 @@ EXPECTED_T212_DEMO_KEY_HASH=<sha256_du_secret_demo>
 
 ### 1. Séparation Infrastructure vs Logique Métier (Single Responsibility)
 Pour garantir la robustesse et la testabilité du moteur, la logique d'exécution a été scindée en deux modules distincts :
-*   **Orchestration de boucle (`engine.py`)** : Il gère les aspects d'infrastructure comme la planification du cycle de 60 secondes, les configurations de connexion à Redis et PostgreSQL, et le démarrage des clients brokers.
-*   **Exécuteur Métier (`signal_executor.py`)** : Il contient la logique pure de trading. Il effectue l'évaluation des signaux, le calcul du NAV, la mise à jour des positions en mémoire, et l'orchestration des fermetures de positions. Cette séparation permet de tester la logique de trading de manière isolée avec des objets simulés (mocks). Guide technique détaillé: **[SignalExecutor](signal_executor.md)**.
+*   **Orchestration de boucle (`engine.py`)** : Il gère les aspects d'infrastructure via `start_loop_async()` (boucle rapide NAV/nettoyage à 30 s et boucle d'évaluation à 60 s par défaut, chaque cycle via `asyncio.to_thread`), les configurations de connexion à Redis et PostgreSQL, et le démarrage des clients brokers. `PAPER_TRADER_POLLING_INTERVAL` (passé en `interval_seconds`) ne modifie que l'intervalle d'évaluation ; la boucle rapide reste à 30 s.
+*   **Exécuteur Métier (`signal_executor.py`)** : Il contient la logique pure de trading. Il effectue l'évaluation des signaux, le calcul du NAV, la mise à jour des positions en mémoire, et l'orchestration des fermetures de positions. Les stratégies live sont exécutées par les runners Python dédiés, **sans import de `vectorbt`** (les imports vectorbt sont paresseux et réservés au backtest, cf. `_vbt_lazy.py`). Cette séparation permet de tester la logique de trading de manière isolée avec des objets simulés (mocks). Guide technique détaillé: **[SignalExecutor](signal_executor.md)**.
 
 ### 2. Gestion Concurrente et Pool Asynchrone (Performance DB)
 La base de données PostgreSQL subit des accès concurrents importants de la part des API FastAPI et des workers synchrones :
@@ -155,19 +157,20 @@ La base de données PostgreSQL subit des accès concurrents importants de la par
 
 ### 3. Sécurisation Critique de l'Interface
 L'API exposée est renforcée contre les menaces d'intrusion web :
-*   **Protection CSRF (Double Submit Cookie)** : Un middleware intercepte toutes les requêtes d'écriture (`POST`, `PUT`, `DELETE`). Il génère un cookie sécurisé et valide la correspondance avec le header personnalisé `X-CSRFToken` envoyé par le frontend.
-*   **Durcissement du Type de Contenu (Content-Type Enforcement)** : Pour bloquer les contournements CSRF via des objets Blob, FormData ou text/plain, l'API exige strictement un en-tête `Content-Type: application/json` pour toute requête modificative.
-*   **Limiteur de Débit Redis (Rate Limiter)** : Un middleware implémente l'algorithme Token Bucket stocké dans Redis pour contrer les attaques DoS et limiter le spam des points d'accès critiques.
-*   **Headers CORS et CSP Stricts** : Le middleware CORS restreint explicitement les requêtes aux domaines autorisés. Les en-têtes de sécurité bloquent le détournement d'iframe (`X-Frame-Options: DENY`), le reniflage de type MIME (`X-Content-Type-Options: nosniff`), et forcent l'utilisation de canaux chiffrés (HSTS). La politique de sécurité du contenu (CSP) a été ajustée pour permettre le chargement de Lightweight Charts en mode local hors-ligne.
-*   **Sessions HMAC v2 à `jti` obligatoire et révocation Redis** : les jetons de session adoptent le format `username:expires:jti:sig` (`SESSION_TTL_SECONDS = 12h`, `SESSION_REFRESH_WINDOW = 4h`). Les anciens jetons sans `jti` sont rejetés. Lors d'un rafraîchissement ou d'une déconnexion, l'ancien `jti` est révoqué atomiquement dans Redis (`session_revoked:{jti}` avec `nx=True, ex=ttl`); si Redis est configuré mais indisponible, `_is_session_revoked()` échoue fail-closed.
-*   **Observabilité temps réel bornée** : `/api/status/heartbeat` calcule ses seuils dynamiquement à partir de `T212_POLLING_INTERVAL` (`1.5×` frais / `3.0×` stale, soit `90 s` / `180 s` par défaut), et `/api/logs/stream` limite le nombre de connexions SSE simultanées via `SSE_MAX_CONNECTIONS` (défaut `5`, HTTP `429` avec `Retry-After: 5`).
-*   **Validation Pydantic** : Les paramètres des stratégies reçus par l'API (`indicator_params`) sont validés à l'entrée par un modèle Pydantic strict (`IndicatorParamsModel`), bloquant les injections de clés ou les types invalides.
+*   **Protection CSRF (Double Submit Cookie)** : Un middleware intercepte toutes les requêtes modificatives (`POST`, `PUT`, `DELETE`, `PATCH`). Il génère un cookie sécurisé et valide la correspondance avec le header personnalisé `X-CSRFToken` envoyé par le frontend. Exemptions limitées à `/api/login` et `/api/csrf-token` ; `/api/logout` est protégé par CSRF et exige `Content-Type: application/json`.
+*   **Durcissement du Type de Contenu (Content-Type Enforcement)** : Pour bloquer les contournements CSRF via des objets Blob, FormData ou text/plain, l'API exige strictement un en-tête `Content-Type: application/json` pour toute requête modificative sous `/api/*` (hors chemins exemptés).
+*   **Limiteur de Débit Redis (Rate Limiter)** : Le middleware applique un compteur à **fenêtre fixe** (`INCR` + `EXPIRE` via script Lua atomique), segmenté par IP et par route : `/api/csrf-token` exempté, `/api/login` 5 requêtes / 300 s, `/api/control/panic` et `/api/control/resume` 3 / 60 s, autres routes `/api/*` 60 / 60 s. En cas d'erreur Redis, le middleware est **fail-open**. Les réponses `429` incluent `Retry-After` (TTL restant). Un burst en bordure de fenêtre fixe peut atteindre jusqu'à 2× le quota.
+*   **Headers CORS et CSP Stricts** : Le middleware CORS restreint explicitement les requêtes aux domaines autorisés. Les en-têtes de sécurité bloquent le détournement d'iframe (`X-Frame-Options: DENY`), le reniflage de type MIME (`X-Content-Type-Options: nosniff`), forcent `Referrer-Policy: strict-origin-when-cross-origin`, `frame-ancestors 'none'` et `form-action 'self'` dans la CSP, et forcent l'utilisation de canaux chiffrés (HSTS en production). La CSP autorise le chargement de Lightweight Charts en mode local hors-ligne. Les réponses `/api/*` (hors SSE) portent `Cache-Control: no-store`.
+*   **Sessions HMAC v2 à `jti` obligatoire et révocation Redis** : les jetons de session adoptent le format `username:expires:jti:sig` (`SESSION_TTL_SECONDS = 12h`, `SESSION_REFRESH_WINDOW = 4h`). Les anciens jetons sans `jti` sont rejetés. Lors d'un rafraîchissement, l'ancien `jti` bénéficie d'une courte fenêtre de grâce Redis (`session_rotated:{jti}`, TTL 30 s) pour absorber les requêtes concurrentes ; la déconnexion révoque immédiatement (`session_revoked:{jti}` avec `nx=True, ex=ttl`). Si Redis est configuré mais indisponible, `_is_session_revoked()` échoue fail-closed.
+*   **Observabilité temps réel bornée** : `/api/status/heartbeat` calcule ses seuils dynamiquement à partir de `T212_POLLING_INTERVAL` (`1.5×` frais / `3.0×` stale, soit `90 s` / `180 s` par défaut), et `/api/logs/stream` limite le nombre de connexions SSE simultanées via `SSE_MAX_CONNECTIONS` (défaut `5`, HTTP `429` avec `Retry-After: 5`) et émet un keep-alive toutes les 15 s.
+*   **Validation Pydantic** : `IndicatorParamsModel` autorise des clés supplémentaires (`extra='allow'`) mais uniquement des valeurs primitives finies et bornées (nombres ≤ `1e12`, chaînes ≤ 256 caractères, aucun dict/liste). Il ne bloque donc pas les clés arbitraires : il en encadre les types et bornes. Les montants de `ConfigUpdate` sont typés `Decimal` pour une persistance exacte en `NUMERIC`.
 
 ### 4. Robustesse et Traçabilité des Erreurs
 Le traitement des exceptions est conçu pour simplifier le diagnostic tout en protégeant les informations sensibles :
 *   **Exceptions Métier Spécifiques** : Les exceptions génériques ont été remplacées par des filtres précis (`ConnectionError`, `asyncpg.PostgresError`, `ValueError`).
-*   **Masquage des Erreurs en Production** : Lorsqu'une défaillance serveur survient, l'utilisateur reçoit une réponse sécurisée : `"An internal error occurred. Reference: {uuid}"`.
-*   **UUID de Corrélation et SIEM** : L'erreur complète est enregistrée dans les logs système accompagnée d'un UUID unique. Les logs d'audit sont structurés au format JSON et centralisés dans `trading_audit.log` pour faciliter l'ingestion SIEM.
+*   **Masquage des Erreurs en Production** : Lorsqu'une défaillance serveur non transitoire survient, l'utilisateur reçoit une réponse sécurisée : `"An internal error occurred. Reference: {uuid}"`.
+*   **Panne DB transitoire** : Les endpoints DB renvoient `503` avec `Retry-After: 5` et `Cache-Control: no-store` ; un pool non initialisé renvoie un message sûr avec ces mêmes en-têtes (aucun détail interne brut).
+*   **UUID de Corrélation et SIEM** : L'erreur complète est enregistrée dans les logs système accompagnée d'un UUID unique. Les événements d'audit (`trading_audit`) sont structurés en JSON pour l'ingestion SIEM ; les logs applicatifs du moteur utilisent le logger `papertrader` (stdout + buffer SSE de la console) et ne sont pas écrits dans `trading_audit.log`.
 *   **Timeouts Réseau Explicites** : Tous les appels HTTP vers des APIs tierces intègrent un timeout explicite de 10 secondes pour éviter le blocage indéfini des threads d'exécution.
 
 ### 5. Protection contre l'Évaporation des Micro-Positions (Trading 212)

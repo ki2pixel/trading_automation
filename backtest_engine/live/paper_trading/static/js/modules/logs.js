@@ -8,6 +8,7 @@ import {
     showToast, 
     showError 
 } from '../ui.js';
+import { enhanceTooltips } from '../tooltip.js';
 
 export let cursorStack = [null]; // each entry: { id: number, timestamp: string } | null
 export let currentPageIndex = 0;
@@ -17,37 +18,85 @@ export let evalCursorStack = [null];
 export let currentEvalPageIndex = 0;
 export const evalLimit = 100;
 
+let txRequestId = 0;
+let evalRequestId = 0;
+let txLoading = false;
+let evalLoading = false;
+let txLastSuccessfulPage = 0;
+let evalLastSuccessfulPage = 0;
+
+const updateTxPaginationControls = () => {
+    const prevBtn = document.getElementById('btn-tx-prev');
+    const nextBtn = document.getElementById('btn-tx-next');
+    const pageTxt = document.getElementById('txt-tx-page');
+    if (prevBtn) prevBtn.disabled = txLoading || currentPageIndex === 0;
+    if (nextBtn) nextBtn.disabled = txLoading || currentPageIndex + 1 >= cursorStack.length;
+    if (pageTxt) pageTxt.textContent = `Page ${currentPageIndex + 1}`;
+};
+
+const updateEvalPaginationControls = () => {
+    const prevBtn = document.getElementById('btn-eval-prev');
+    const nextBtn = document.getElementById('btn-eval-next');
+    const pageTxt = document.getElementById('txt-eval-page');
+    if (prevBtn) prevBtn.disabled = evalLoading || currentEvalPageIndex === 0;
+    if (nextBtn) nextBtn.disabled = evalLoading || currentEvalPageIndex + 1 >= evalCursorStack.length;
+    if (pageTxt) pageTxt.textContent = `Page ${currentEvalPageIndex + 1}`;
+};
+
 export const resetTxPagination = () => {
+    txRequestId++;
+    txLoading = false;
     cursorStack = [null];
     currentPageIndex = 0;
+    txLastSuccessfulPage = 0;
+    updateTxPaginationControls();
 };
 
 export const goNextTxPage = () => {
+    if (txLoading || currentPageIndex + 1 >= cursorStack.length) return false;
     currentPageIndex++;
+    return true;
 };
 
 export const goPrevTxPage = () => {
-    if (currentPageIndex > 0) {
-        currentPageIndex--;
-    }
+    if (txLoading || currentPageIndex === 0) return false;
+    currentPageIndex--;
+    return true;
 };
 
 export const goNextEvalPage = () => {
+    if (evalLoading || currentEvalPageIndex + 1 >= evalCursorStack.length) return false;
     currentEvalPageIndex++;
+    return true;
 };
 
 export const goPrevEvalPage = () => {
-    if (currentEvalPageIndex > 0) {
-        currentEvalPageIndex--;
+    if (evalLoading || currentEvalPageIndex === 0) return false;
+    currentEvalPageIndex--;
+    return true;
+};
+
+const updateCursorStack = (stack, pageIndex, dataLength, pageLimit, data) => {
+    if (dataLength === pageLimit) {
+        const lastItem = data[data.length - 1];
+        stack.length = pageIndex + 1;
+        stack[pageIndex + 1] = { id: lastItem.id, timestamp: lastItem.timestamp };
+    } else {
+        stack.length = pageIndex + 1;
     }
 };
 
 export const fetchTransactions = async () => {
+    const requestId = ++txRequestId;
+    const requestedPage = currentPageIndex;
+    const cursor = cursorStack[requestedPage];
+    const cursorTs = cursor ? cursor.timestamp : null;
+    const cursorId = cursor ? cursor.id : null;
+    txLoading = true;
+    updateTxPaginationControls();
     try {
-        const cursor = cursorStack[currentPageIndex];
-        const cursorTs = cursor ? cursor.timestamp : null;
-        const cursorId = cursor ? cursor.id : null;
         const data = await getTransactions(txLimit, 0, cursorTs, cursorId);
+        if (requestId !== txRequestId) return;
         if (!Array.isArray(data)) {
             throw new Error('Invalid transactions payload');
         }
@@ -109,31 +158,35 @@ export const fetchTransactions = async () => {
             });
         }
         
-        // Update UI pagination controls
-        const prevBtn = document.getElementById('btn-tx-prev');
-        const nextBtn = document.getElementById('btn-tx-next');
-        const pageTxt = document.getElementById('txt-tx-page');
-        
-        if (prevBtn) prevBtn.disabled = currentPageIndex === 0;
-        if (nextBtn) nextBtn.disabled = data.length < txLimit;
-        if (pageTxt) pageTxt.textContent = `Page ${currentPageIndex + 1}`;
-
-        if (data.length === txLimit) {
-            const lastItem = data[data.length - 1];
-            const nextCursor = { id: lastItem.id, timestamp: lastItem.timestamp };
-            if (cursorStack.length === currentPageIndex + 1) {
-                cursorStack.push(nextCursor);
+        updateCursorStack(cursorStack, requestedPage, data.length, txLimit, data);
+        txLastSuccessfulPage = requestedPage;
+        updateTxPaginationControls();
+    } catch (e) {
+        if (requestId === txRequestId) {
+            console.error('Error rendering transactions', e);
+            if (currentPageIndex !== txLastSuccessfulPage) {
+                currentPageIndex = txLastSuccessfulPage;
             }
         }
-    } catch (e) { console.error('Error rendering transactions', e); }
+    } finally {
+        if (requestId === txRequestId) {
+            txLoading = false;
+            updateTxPaginationControls();
+        }
+    }
 };
 
 export const fetchEvaluations = async () => {
+    const requestId = ++evalRequestId;
+    const requestedPage = currentEvalPageIndex;
+    const cursor = evalCursorStack[requestedPage];
+    const cursorTs = cursor ? cursor.timestamp : null;
+    const cursorId = cursor ? cursor.id : null;
+    evalLoading = true;
+    updateEvalPaginationControls();
     try {
-        const cursor = evalCursorStack[currentEvalPageIndex];
-        const cursorTs = cursor ? cursor.timestamp : null;
-        const cursorId = cursor ? cursor.id : null;
         const data = await getEvaluations(evalLimit, 0, cursorTs, cursorId);
+        if (requestId !== evalRequestId) return;
         if (!Array.isArray(data)) {
             throw new Error('Invalid evaluations payload');
         }
@@ -245,24 +298,24 @@ export const fetchEvaluations = async () => {
                 tbody.appendChild(tr);
             });
         }
+        enhanceTooltips(tbody);
 
-        // Update UI pagination controls
-        const prevBtn = document.getElementById('btn-eval-prev');
-        const nextBtn = document.getElementById('btn-eval-next');
-        const pageTxt = document.getElementById('txt-eval-page');
-        
-        if (prevBtn) prevBtn.disabled = currentEvalPageIndex === 0;
-        if (nextBtn) nextBtn.disabled = data.length < evalLimit;
-        if (pageTxt) pageTxt.textContent = `Page ${currentEvalPageIndex + 1}`;
-
-        if (data.length === evalLimit) {
-            const lastItem = data[data.length - 1];
-            const nextCursor = { id: lastItem.id, timestamp: lastItem.timestamp };
-            if (evalCursorStack.length === currentEvalPageIndex + 1) {
-                evalCursorStack.push(nextCursor);
+        updateCursorStack(evalCursorStack, requestedPage, data.length, evalLimit, data);
+        evalLastSuccessfulPage = requestedPage;
+        updateEvalPaginationControls();
+    } catch (e) {
+        if (requestId === evalRequestId) {
+            console.error('Error rendering evaluations', e);
+            if (currentEvalPageIndex !== evalLastSuccessfulPage) {
+                currentEvalPageIndex = evalLastSuccessfulPage;
             }
         }
-    } catch (e) { console.error('Error rendering evaluations', e); }
+    } finally {
+        if (requestId === evalRequestId) {
+            evalLoading = false;
+            updateEvalPaginationControls();
+        }
+    }
 };
 
 export const initLogsSSE = () => {

@@ -718,7 +718,7 @@ def test_cov04_chart_nominal_v4_render_and_redis_cache(
     # Then: les réponses ont transité par le cache Redis async simulé
     redis_values = browser_page.server.fake_redis.values
     assert "perf_metrics:sap" in redis_values
-    assert "candles:sap:1000" in redis_values
+    assert "candles:sap:5000" in redis_values
     browser_page.monitor.assert_clean()
 
 

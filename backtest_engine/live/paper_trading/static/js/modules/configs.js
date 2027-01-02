@@ -13,8 +13,64 @@ import {
 } from '../ui.js';
 
 import { setupModalAccessibility } from './dashboard.js';
+import { enhanceTooltips } from '../tooltip.js';
 
 export let cachedConfigs = null;
+let editOriginalParams = {};
+let editConfigId = null;
+const togglesInFlight = new Set();
+
+const focusConfigTrigger = (configId) => {
+    if (configId === null || configId === undefined) return false;
+    const buttons = document.querySelectorAll('.btn-edit');
+    for (const button of buttons) {
+        if (
+            button &&
+            typeof button.getAttribute === 'function' &&
+            button.getAttribute('data-config-id') === String(configId)
+        ) {
+            if (typeof button.focus === 'function') button.focus();
+            return true;
+        }
+    }
+    return false;
+};
+
+const parseIndicatorParamsObject = (rawValue) => {
+    const raw = String(rawValue || '').trim();
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Indicator parameters must be a JSON object');
+    }
+    return parsed;
+};
+
+const buildIndicatorParamsDiff = (originalParams, incomingParams) => {
+    const original = originalParams && typeof originalParams === 'object' ? originalParams : {};
+    const incoming = incomingParams && typeof incomingParams === 'object' ? incomingParams : {};
+    const diff = {};
+    for (const key of Object.keys(original)) {
+        if (!Object.prototype.hasOwnProperty.call(incoming, key)) {
+            diff[key] = null;
+        }
+    }
+    for (const [key, value] of Object.entries(incoming)) {
+        if (
+            !Object.prototype.hasOwnProperty.call(original, key) ||
+            JSON.stringify(original[key]) !== JSON.stringify(value)
+        ) {
+            diff[key] = value;
+        }
+    }
+    return diff;
+};
+
+const parseConfigAmount = (inputId) => {
+    const raw = document.getElementById(inputId)?.value;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value <= 0 || value > 1e12) return null;
+    return value;
+};
 
 export const invalidateConfigsCache = () => {
     cachedConfigs = null;
@@ -167,12 +223,14 @@ export const fetchConfigs = async (forceRefresh = false) => {
             btnEdit.className = 'btn-edit';
             btnEdit.confData = conf;
             btnEdit.textContent = 'Edit';
+            btnEdit.setAttribute('data-config-id', String(conf.id));
             btnEdit.setAttribute('aria-label', `Edit configuration for strategy ${conf.strategy_name} for ${conf.asset}`);
             tdEdit.appendChild(btnEdit);
             tr.appendChild(tdEdit);
 
             tbody.appendChild(tr);
         });
+        enhanceTooltips(tbody);
 
         // Re-populate Asset Select Dropdown, preserving current selection
         const selector = document.getElementById('asset-selector');
@@ -196,25 +254,32 @@ export const fetchConfigs = async (forceRefresh = false) => {
         // Bind strategy toggle switches
         document.querySelectorAll('.toggle-strategy-active').forEach(checkbox => {
             checkbox.addEventListener('change', async (e) => {
-                const id = e.target.getAttribute('data-id');
-                const isActive = e.target.checked;
+                const target = e.target;
+                const id = target.getAttribute('data-id');
+                if (id === null || togglesInFlight.has(String(id))) return;
+                const isActive = target.checked;
+                togglesInFlight.add(String(id));
+                target.disabled = true;
                 
                 try {
                     const res = await toggleConfig(id, isActive);
                     if (res.ok) {
                         cachedConfigs = null; // Invalidate cache
-                        fetchConfigs(); // reload statuses
+                        await fetchConfigs(); // reload statuses
                     } else {
                         if (!isErrorStatusAlreadyNotified(res.status)) {
                             showError('Failed to toggle strategy status.', `Status code: ${res.status}`);
                         }
-                        e.target.checked = !isActive;
+                        target.checked = !isActive;
                     }
                 } catch(err) {
                     if (!(err && err.userNotified)) {
                         showError('An error occurred while toggling strategy status.', err);
                     }
-                    e.target.checked = !isActive;
+                    target.checked = !isActive;
+                } finally {
+                    togglesInFlight.delete(String(id));
+                    target.disabled = false;
                 }
             });
         });
@@ -232,7 +297,16 @@ export const fetchConfigs = async (forceRefresh = false) => {
 export const openEditModal = (conf, triggerEl) => {
     const modal = document.getElementById('edit-modal');
     if (!modal) return;
+    editConfigId = conf.id;
+    editOriginalParams = conf.indicator_params && typeof conf.indicator_params === 'object'
+        ? { ...conf.indicator_params }
+        : {};
     modal.triggerElement = triggerEl;
+    modal.restoreFocus = () => {
+        if (!focusConfigTrigger(editConfigId) && triggerEl && typeof triggerEl.focus === 'function') {
+            triggerEl.focus();
+        }
+    };
     document.getElementById('edit-id').value = conf.id;
     document.getElementById('edit-initial-cap').value = conf.initial_capital;
     document.getElementById('edit-initial-bucket').value = conf.initial_capital_bucket;
@@ -264,32 +338,33 @@ export const initConfigsModule = () => {
         
         let indicatorParams = {};
         try {
-            const rawVal = document.getElementById('edit-indicator-params').value.trim();
-            indicatorParams = rawVal ? JSON.parse(rawVal) : {};
+            indicatorParams = parseIndicatorParamsObject(
+                document.getElementById('edit-indicator-params').value
+            );
         } catch (err) {
-            showToast('Invalid JSON format in indicator parameters.', 'error');
+            showToast('Indicator parameters must be a valid JSON object.', 'error');
             return;
         }
 
-        const initialCap = parseFloat(document.getElementById('edit-initial-cap').value);
-        const initialBucket = parseFloat(document.getElementById('edit-initial-bucket').value);
-        const maxBucket = parseFloat(document.getElementById('edit-max-bucket').value);
-        const maxEntry = parseFloat(document.getElementById('edit-max-entry').value);
+        const initialCap = parseConfigAmount('edit-initial-cap');
+        const initialBucket = parseConfigAmount('edit-initial-bucket');
+        const maxBucket = parseConfigAmount('edit-max-bucket');
+        const maxEntry = parseConfigAmount('edit-max-entry');
 
-        if (isNaN(initialCap) || initialCap <= 0) {
-            showToast('Initial capital must be a number greater than 0.', 'error');
+        if (initialCap === null) {
+            showToast('Initial capital must be a finite number greater than 0 and at most 1e12.', 'error');
             return;
         }
-        if (isNaN(initialBucket) || initialBucket <= 0) {
-            showToast('Initial capital bucket must be a number greater than 0.', 'error');
+        if (initialBucket === null) {
+            showToast('Initial capital bucket must be a finite number greater than 0 and at most 1e12.', 'error');
             return;
         }
-        if (isNaN(maxBucket) || maxBucket <= 0) {
-            showToast('Maximum capital bucket must be a number greater than 0.', 'error');
+        if (maxBucket === null) {
+            showToast('Maximum capital bucket must be a finite number greater than 0 and at most 1e12.', 'error');
             return;
         }
-        if (isNaN(maxEntry) || maxEntry <= 0) {
-            showToast('Maximum entry price must be a number greater than 0.', 'error');
+        if (maxEntry === null) {
+            showToast('Maximum entry price must be a finite number greater than 0 and at most 1e12.', 'error');
             return;
         }
         if (initialBucket > maxBucket) {
@@ -303,7 +378,7 @@ export const initConfigsModule = () => {
             max_capital_bucket: maxBucket,
             max_entry_price: maxEntry,
             is_active: document.getElementById('edit-is-active').checked,
-            indicator_params: indicatorParams
+            indicator_params: buildIndicatorParamsDiff(editOriginalParams, indicatorParams)
         };
 
         setButtonLoading(submitBtn, true, 'Saving...');
@@ -312,12 +387,14 @@ export const initConfigsModule = () => {
             const res = await updateConfig(id, payload);
             if (res.ok) {
                 modal.style.display = 'none';
-                if (modal.triggerElement) {
-                    modal.triggerElement.focus();
-                }
                 showToast('Configuration updated successfully.', 'success');
                 cachedConfigs = null;
-                fetchConfigs();
+                await fetchConfigs();
+                if (modal.restoreFocus) {
+                    modal.restoreFocus();
+                } else if (modal.triggerElement && typeof modal.triggerElement.focus === 'function') {
+                    modal.triggerElement.focus();
+                }
             } else {
                 if (!isErrorStatusAlreadyNotified(res.status)) {
                     showError('Failed to update configuration.', `Status code: ${res.status}`);

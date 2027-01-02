@@ -112,6 +112,7 @@ async def init_async_pool(dsn: str, min_size: int = 2, max_size: int = 10) -> An
         timeout=connect_timeout,
         command_timeout=command_timeout,
         max_inactive_connection_lifetime=inactive_lifetime,
+        server_settings={"timezone": "UTC"},
     )
     logger.info(
         "[ConnectionManager] asyncpg Pool initialized (min=%s, max=%s, ssl=%s, timeout=%ss, command_timeout=%ss)",

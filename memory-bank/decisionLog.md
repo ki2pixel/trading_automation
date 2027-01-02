@@ -1,5 +1,9 @@
 # Journal des Décisions
 
+## [2027-01-02 13:33:00] - Finalisation remédiation P2 frontend Paper Trading
+
+- **Décisions** : conservation de la fusion partielle serveur sur `PUT /api/configs/{id}` avec diff UI émettant `null` pour les clés supprimées (`FE-12`) ; typage `Decimal` strict dans `ConfigUpdate` (`MAX_CONFIG_AMOUNT`) et normalisation `_as_utc()` + `server_settings={"timezone": "UTC"}` + `tzdata>=2022.7` explicite (`FE-13`, `FE-03`/`tzdata`) ; alignement de la fenêtre graphique à `getCandles(limit=5000)` et mise à jour de l'assertion de clé Redis `candles:sap:5000` dans `tests/test_frontend_remediation.py` (`FE-11`) ; tooltip portail global accessible au clavier (`tooltip.js`, hors `overflow: auto`) (`FE-16`) ; remplacement du contrôle statique de sous-chaînes dans `test_portfolio_performance.py` par un test comportemental Node (`COV-05`).
+
 ## [2027-01-02 12:07:00] - Remédiation P1 frontend Paper Trading
 
 - **Décisions** : rotation de session avec clé de grâce Redis `session_rotated:{jti}` (TTL 30 s, jamais au logout) ; `/api/logout` hors exemptions CSRF ; `Cache-Control: no-store` sur `/api/*` hors SSE ; 429 avec `Retry-After` issu du TTL Redis ; polling frontend `setTimeout` avec backoff borné 10→120 s et respect `Retry-After` sans cascade sur échec heartbeat ; panic timeout 90 s + garde anti-rejeu + refresh systématique de l'état critique ; graphique migré API Lightweight Charts v4.1.3 ; SSE `boot_id` + keep-alive 15 s ; fixture E2E réversible (mock `get_async_pool`/`get_async_redis_client`, `lifespan="off"`, assertions `pageerror`/5xx).

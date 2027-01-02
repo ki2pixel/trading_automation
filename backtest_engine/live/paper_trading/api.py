@@ -43,6 +43,13 @@ def _is_production() -> bool:
         or os.getenv("RENDER") is not None
     )
 
+
+def _as_utc(value: datetime) -> datetime:
+    """Normalize a datetime to UTC-aware for API serialization and comparisons."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
 # Global thread-safe logs buffer with monotonic sequence counter (PT-09)
 log_buffer = collections.deque(maxlen=1000)
 log_lock = threading.Lock()
@@ -136,6 +143,7 @@ async def _get_pool():
 
 
 MAX_INDICATOR_NUMBER = 1e12
+MAX_CONFIG_AMOUNT = Decimal("1000000000000")
 MAX_INDICATOR_STRING_LENGTH = 256
 
 
@@ -215,10 +223,10 @@ class IndicatorParamsModel(BaseModel):
 class ConfigUpdate(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
-    initial_capital: float = Field(gt=0, le=MAX_INDICATOR_NUMBER)
-    initial_capital_bucket: float = Field(gt=0, le=MAX_INDICATOR_NUMBER)
-    max_capital_bucket: float = Field(gt=0, le=MAX_INDICATOR_NUMBER)
-    max_entry_price: float = Field(gt=0, le=MAX_INDICATOR_NUMBER)
+    initial_capital: Decimal = Field(gt=Decimal("0"), le=MAX_CONFIG_AMOUNT)
+    initial_capital_bucket: Decimal = Field(gt=Decimal("0"), le=MAX_CONFIG_AMOUNT)
+    max_capital_bucket: Decimal = Field(gt=Decimal("0"), le=MAX_CONFIG_AMOUNT)
+    max_entry_price: Decimal = Field(gt=Decimal("0"), le=MAX_CONFIG_AMOUNT)
     is_active: bool
     indicator_params: IndicatorParamsModel | None = None
 
@@ -274,7 +282,7 @@ async def get_portfolio():
                     "cash_balance": float(r["paper_cash_balance"]),
                     "allocated_balance": float(r["allocated_balance"]),
                     "total_nav": float(r["total_nav"]),
-                    "last_updated": r["last_updated"].replace(tzinfo=timezone.utc).isoformat() if r["last_updated"] else None,
+                    "last_updated": _as_utc(r["last_updated"]).isoformat() if r["last_updated"] else None,
                 }
             if "trading212" not in portfolio:
                 portfolio["trading212"] = {"cash_balance": 0.0, "allocated_balance": 0.0, "total_nav": 0.0, "last_updated": None}
@@ -376,7 +384,7 @@ async def get_positions():
                     "id": r["id"], "asset": r["asset"], "strategy_name": r["strategy_name"],
                     "qty": float(r["qty"]), "entry_price": float(r["entry_price"]),
                     "current_price": float(r["current_price"]), "pnl": float(r["pnl"]),
-                    "updated_at": r["updated_at"].replace(tzinfo=timezone.utc).isoformat() if r["updated_at"] else None,
+                    "updated_at": _as_utc(r["updated_at"]).isoformat() if r["updated_at"] else None,
                 } for r in rows
             ]
     except HTTPException:
@@ -432,7 +440,7 @@ async def get_transactions(limit: int = 50, offset: int = 0, cursor_timestamp: s
             return [
                 {
                     "id": r["id"],
-                    "timestamp": r["timestamp"].replace(tzinfo=timezone.utc).isoformat() if r["timestamp"] else None,
+                    "timestamp": _as_utc(r["timestamp"]).isoformat() if r["timestamp"] else None,
                     "asset": r["asset"], "strategy_name": r["strategy_name"],
                     "action": r["action"], "qty": float(r["qty"]),
                     "price": float(r["price"]), "total_value": float(r["total_value"]),
@@ -494,7 +502,7 @@ async def get_evaluations(limit: int = 100, offset: int = 0, status: str | None 
             query += f" ORDER BY timestamp DESC, id DESC LIMIT ${param_idx}"
             params.append(limit)
         else:
-            query += f" ORDER BY timestamp DESC LIMIT ${param_idx} OFFSET ${param_idx + 1}"
+            query += f" ORDER BY timestamp DESC, id DESC LIMIT ${param_idx} OFFSET ${param_idx + 1}"
             params.append(limit)
             params.append(offset)
 
@@ -503,7 +511,7 @@ async def get_evaluations(limit: int = 100, offset: int = 0, status: str | None 
             return [
                 {
                     "id": r["id"],
-                    "timestamp": r["timestamp"].replace(tzinfo=timezone.utc).isoformat() if r["timestamp"] else None,
+                    "timestamp": _as_utc(r["timestamp"]).isoformat() if r["timestamp"] else None,
                     "strategy_name": r["strategy_name"],
                     "asset": r["asset"],
                     "timeframe": r["timeframe"],
@@ -668,7 +676,7 @@ async def get_candles(ticker: str, limit: int = 1000):
             )
             result = [
                 {
-                    "time": int(r["timestamp_minute"].replace(tzinfo=timezone.utc).timestamp()),
+                    "time": int(_as_utc(r["timestamp_minute"]).timestamp()),
                     "open": float(r["open"]),
                     "high": float(r["high"]),
                     "low": float(r["low"]),
@@ -714,10 +722,7 @@ async def get_heartbeat():
                 if not last_price or max_updated > last_price:
                     last_price = max_updated
 
-                if max_updated.tzinfo is None:
-                    max_updated = max_updated.replace(tzinfo=timezone.utc)
-                else:
-                    max_updated = max_updated.astimezone(timezone.utc)
+                max_updated = _as_utc(max_updated)
                 seconds_ago = (now - max_updated).total_seconds()
 
                 if seconds_ago < fresh_threshold:
@@ -743,14 +748,11 @@ async def get_heartbeat():
             last_eval = eval_row[0] if eval_row else None
             
             # Format outputs
-            last_tx_str = last_tx.replace(tzinfo=timezone.utc).isoformat() if last_tx else None
-            last_eval_str = last_eval.replace(tzinfo=timezone.utc).isoformat() if last_eval else None
+            last_tx_str = _as_utc(last_tx).isoformat() if last_tx else None
+            last_eval_str = _as_utc(last_eval).isoformat() if last_eval else None
             
             if last_price:
-                if last_price.tzinfo is None:
-                    last_price = last_price.replace(tzinfo=timezone.utc)
-                else:
-                    last_price = last_price.astimezone(timezone.utc)
+                last_price = _as_utc(last_price)
                 last_price_str = last_price.isoformat()
             else:
                 last_price_str = None
@@ -873,8 +875,7 @@ async def panic_close_all(request: Request):
                     updated_at = r["updated_at"]
                     if updated_at is None:
                         continue
-                    if updated_at.tzinfo is None:
-                        updated_at = updated_at.replace(tzinfo=timezone.utc)
+                    updated_at = _as_utc(updated_at)
                     if now - updated_at > timedelta(minutes=3):
                         continue
                     price_map[r["ticker"].lower()] = Decimal(str(r["price"]))
@@ -1095,7 +1096,7 @@ async def get_performance_metrics(ticker: str):
             )
             candles = [
                 {
-                    "time": int(r["timestamp_minute"].replace(tzinfo=timezone.utc).timestamp()),
+                    "time": int(_as_utc(r["timestamp_minute"]).timestamp()),
                     "open": r["open"],
                     "high": r["high"],
                     "low": r["low"],
@@ -1129,8 +1130,8 @@ async def get_performance_metrics(ticker: str):
             for r in tx_rows:
                 row = dict(r)
                 ts = row.get("timestamp")
-                if ts is not None and ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
+                if ts is not None:
+                    ts = _as_utc(ts)
                 txs.append(
                     {
                         "id": row.get("id"),
@@ -1188,11 +1189,11 @@ def _compute_performance_metrics_sync(initial_capital: Decimal, candles: list, t
     def _tx_datetime(tx: dict, fallback_index: int) -> datetime:
         ts = tx.get("timestamp")
         if isinstance(ts, datetime):
-            return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+            return _as_utc(ts)
         if isinstance(ts, str) and ts.strip():
             try:
                 parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+                return _as_utc(parsed)
             except ValueError:
                 pass
         ts_ms = tx.get("timestamp_ms")

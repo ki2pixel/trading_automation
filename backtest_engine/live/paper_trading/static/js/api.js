@@ -298,8 +298,13 @@ export async function getEvaluations(limit = 100, offset = 0, cursorTimestamp = 
     if (cursorTimestamp) {
         url += `&cursor_timestamp=${encodeURIComponent(cursorTimestamp)}`;
     }
-    if (cursorId !== null && cursorId !== undefined) {
-        url += `&cursor_id=${encodeURIComponent(cursorId)}`;
+    if (cursorId !== null && cursorId !== undefined && cursorId !== '') {
+        const parsedId = Number(cursorId);
+        if (Number.isInteger(parsedId)) {
+            url += `&cursor_id=${encodeURIComponent(parsedId)}`;
+        } else {
+            console.warn(`[API] Ignored invalid cursorId '${cursorId}' (integer required)`);
+        }
     }
     return await fetchJsonOk(url);
 }
@@ -349,8 +354,11 @@ export async function getPerformanceMetrics(ticker) {
     return data;
 }
 
-export async function getCandles(ticker) {
-    const data = await fetchJsonOk(`/api/candles?ticker=${encodeURIComponent(ticker)}`);
+export async function getCandles(ticker, limit = 5000) {
+    const safeLimit = Number.isInteger(limit) && limit > 0 ? limit : 5000;
+    const data = await fetchJsonOk(
+        `/api/candles?ticker=${encodeURIComponent(ticker)}&limit=${encodeURIComponent(safeLimit)}`
+    );
     if (!Array.isArray(data)) {
         throw new Error('Invalid candles payload');
     }
