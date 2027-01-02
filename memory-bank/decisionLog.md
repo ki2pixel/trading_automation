@@ -1,5 +1,9 @@
 # Journal des Décisions
 
+## [2027-01-02 12:07:00] - Remédiation P1 frontend Paper Trading
+
+- **Décisions** : rotation de session avec clé de grâce Redis `session_rotated:{jti}` (TTL 30 s, jamais au logout) ; `/api/logout` hors exemptions CSRF ; `Cache-Control: no-store` sur `/api/*` hors SSE ; 429 avec `Retry-After` issu du TTL Redis ; polling frontend `setTimeout` avec backoff borné 10→120 s et respect `Retry-After` sans cascade sur échec heartbeat ; panic timeout 90 s + garde anti-rejeu + refresh systématique de l'état critique ; graphique migré API Lightweight Charts v4.1.3 ; SSE `boot_id` + keep-alive 15 s ; fixture E2E réversible (mock `get_async_pool`/`get_async_redis_client`, `lifespan="off"`, assertions `pageerror`/5xx).
+
 *Note: Les entrées antérieures sont archivées dans [decisionLog_archive_202608.md](file:///home/kidpixel/trading_automation_v2/memory-bank/archives/decisionLog_archive_202608.md)*
 
 ## [2027-01-01 23:57:00] - Remédiation des constats P0 Paper Trading par journal d'ordres durable et garde-fous broker-first

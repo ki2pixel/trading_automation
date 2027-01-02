@@ -101,7 +101,7 @@ def test_rate_limiter_fallback_recovers_orphan_ttl_minus_one() -> None:
 
     # When: executing a request through the middleware fallback
     with patch("backtest_engine.live.connection.get_async_redis_client", return_value=mock_redis):
-        response = client.get("/api/strategy-configs")
+        response = client.get("/api/configs")
 
     # Then: TTL=-1 triggers EXPIRE recovery even though current_requests != 1
     assert response.status_code == 401
@@ -119,7 +119,7 @@ def test_rate_limiter_fails_open_on_redis_connection_error(caplog) -> None:
     # When: sending an API request while Valkey drops the idle socket
     with caplog.at_level(logging.WARNING):
         with patch("backtest_engine.live.connection.get_async_redis_client", return_value=mock_redis):
-            response = client.get("/api/strategy-configs")
+            response = client.get("/api/configs")
 
     # Then: middleware logs moderate warning and fails open without 429/500
     assert response.status_code == 401
@@ -137,7 +137,7 @@ def test_rate_limiter_fails_open_on_invalid_eval_result() -> None:
 
     # When: calling an API route
     with patch("backtest_engine.live.connection.get_async_redis_client", return_value=mock_redis):
-        response = client.get("/api/strategy-configs")
+        response = client.get("/api/configs")
 
     # Then: fail-open prevents 500/429
     assert response.status_code == 401

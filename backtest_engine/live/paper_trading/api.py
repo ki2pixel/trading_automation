@@ -48,6 +48,9 @@ log_buffer = collections.deque(maxlen=1000)
 log_lock = threading.Lock()
 _log_seq_counter = 0
 _log_seq_lock = threading.Lock()
+_LOG_BOOT_ID = uuid.uuid4().hex
+SSE_POLL_INTERVAL_SECONDS = 0.5
+SSE_KEEPALIVE_INTERVAL_SECONDS = 15.0
 _sse_connections_lock = threading.Lock()
 _sse_active_connections = 0
 DEFAULT_SSE_MAX_CONNECTIONS = 5
@@ -103,6 +106,7 @@ class DequeLogHandler(logging.Handler):
             seq = _log_seq_counter
         entry = {
             "seq": seq,
+            "boot_id": _LOG_BOOT_ID,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "message": record.getMessage()
@@ -118,12 +122,17 @@ logger.addHandler(deque_handler)
 
 
 async def _get_pool():
-    """Get the asyncpg pool. Raises HTTPException if unavailable."""
+    """Get the asyncpg pool. Raises a safe, retryable HTTPException if unavailable."""
     from backtest_engine.live.connection import get_async_pool
     try:
         return await get_async_pool()
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+    except RuntimeError:
+        logger.warning("[API] Async database pool unavailable.")
+        raise HTTPException(
+            status_code=503,
+            detail="Database temporarily unavailable. Please retry.",
+            headers={"Retry-After": "5", "Cache-Control": "no-store"},
+        )
 
 
 MAX_INDICATOR_NUMBER = 1e12
@@ -992,12 +1001,14 @@ async def stream_logs(request: Request):
             
         for log in buffered_logs:
             yield f"data: {json.dumps(log)}\n\n"
-            
+
+        loop = asyncio.get_running_loop()
+        last_keepalive_at = loop.time()
         while True:
             if await request.is_disconnected():
                 logger.info("[API] Client disconnected from log stream. Stopping generator.")
                 break
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(SSE_POLL_INTERVAL_SECONDS)
             new_logs = []
             with log_lock:
                 # PT-09: Use monotonic seq counter instead of index-based tracking.
@@ -1006,11 +1017,23 @@ async def stream_logs(request: Request):
                     if entry["seq"] > last_sent_seq:
                         new_logs.append(entry)
                         last_sent_seq = entry["seq"]
-            for log in new_logs:
-                yield f"data: {json.dumps(log)}\n\n"
+            if new_logs:
+                for log in new_logs:
+                    yield f"data: {json.dumps(log)}\n\n"
+                last_keepalive_at = loop.time()
+            elif loop.time() - last_keepalive_at >= SSE_KEEPALIVE_INTERVAL_SECONDS:
+                yield ": keepalive\n\n"
+                last_keepalive_at = loop.time()
 
     try:
-        return _SseStreamingResponse(log_generator(), media_type="text/event-stream")
+        return _SseStreamingResponse(
+            log_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
     except Exception:
         _release_sse_slot()
         raise
@@ -1140,9 +1163,10 @@ async def get_performance_metrics(ticker: str):
                 
         return result
         
-    except asyncpg.PostgresError as e:
-        logger.exception(f"[API] Database error fetching performance metrics for {ticker}")
-        raise HTTPException(status_code=500, detail="Database error calculating performance metrics")
+    except asyncpg.PostgresError:
+        # Propagate to the global handler: transient errors become 503 + Retry-After,
+        # non-transient ones become masked 500 responses with a correlation UUID.
+        raise
 
 
 def _compute_performance_metrics_sync(initial_capital: Decimal, candles: list, txs: list) -> dict:
@@ -1388,6 +1412,7 @@ def verify_session_token(token: str, secret: str) -> tuple[bool, str | None, int
 SESSION_TTL_SECONDS = 12 * 3600       # 12 hours
 SESSION_REFRESH_WINDOW = 4 * 3600     # Re-sign when less than 4h remain
 SESSION_COOKIE_MAX_AGE = SESSION_TTL_SECONDS
+SESSION_ROTATION_GRACE_SECONDS = 30   # Concurrent requests may finish with the rotated jti
 
 
 class SessionStoreUnavailable(RuntimeError):
@@ -1429,6 +1454,22 @@ async def _is_session_revoked(jti: str) -> bool:
         raise SessionStoreUnavailable("Session revocation check failed") from exc
 
 
+async def _is_session_in_rotation_grace(jti: str) -> bool:
+    """Return True while a rotated jti remains inside its short concurrency grace window."""
+    if not jti:
+        return False
+    client = await _get_session_redis_client()
+    if client is None:
+        return False
+    try:
+        result = await asyncio.wait_for(
+            client.exists(f"session_rotated:{jti}"), timeout=1.0
+        )
+        return bool(result)
+    except Exception as exc:
+        raise SessionStoreUnavailable("Session rotation grace check failed") from exc
+
+
 async def _revoke_session(jti: str, ttl: int, *, only_if_new: bool = False) -> bool:
     """Revoke a jti with residual TTL; with only_if_new, atomically elect one winner."""
     if not jti or ttl <= 0:
@@ -1448,6 +1489,47 @@ async def _revoke_session(jti: str, ttl: int, *, only_if_new: bool = False) -> b
         return True
     except Exception as exc:
         raise SessionStoreUnavailable("Session revocation write failed") from exc
+
+
+async def _rotate_session(
+    jti: str,
+    ttl: int,
+    grace_ttl: int = SESSION_ROTATION_GRACE_SECONDS,
+) -> bool:
+    """Rotate a session jti atomically with a short concurrency grace window.
+
+    The permanent revocation key prevents replay after the grace TTL. The short
+    ``session_rotated`` key only lets in-flight requests using the previous jti
+    complete instead of triggering a spurious 401/logout.
+
+    Without Redis in local development (store not required), rotation is allowed
+    so the new cookie can still be emitted; old tokens simply cannot be revoked.
+    """
+    if not jti or ttl <= 0:
+        return False
+    client = await _get_session_redis_client()
+    if client is None:
+        # _get_session_redis_client raises when a store is required (production
+        # or REDIS_URL configured); reaching here means local dev without Redis.
+        return True
+    try:
+        claimed = await asyncio.wait_for(
+            client.set(f"session_revoked:{jti}", "1", nx=True, ex=ttl), timeout=1.0
+        )
+        if not claimed:
+            return False
+        if grace_ttl > 0:
+            await asyncio.wait_for(
+                client.set(
+                    f"session_rotated:{jti}",
+                    "1",
+                    ex=min(grace_ttl, max(1, ttl)),
+                ),
+                timeout=1.0,
+            )
+        return True
+    except Exception as exc:
+        raise SessionStoreUnavailable("Session rotation write failed") from exc
 
 def get_paper_trader_credentials() -> tuple[str, str]:
     user = os.getenv("PAPER_TRADER_USER", "admin")
@@ -1583,5 +1665,19 @@ async def logout(request: Request):
                     logger.warning("[Session] Failed to revoke jti during logout")
 
     response = RedirectResponse(url="/login.html", status_code=303)
-    response.delete_cookie(key="paper_trader_session", path="/")
+    is_prod = _is_production()
+    response.delete_cookie(
+        key="paper_trader_session",
+        path="/",
+        secure=is_prod,
+        httponly=True,
+        samesite="strict",
+    )
+    response.delete_cookie(
+        key="csrftoken",
+        path="/",
+        secure=is_prod,
+        httponly=True,
+        samesite="strict",
+    )
     return response

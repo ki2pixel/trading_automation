@@ -271,13 +271,13 @@ def test_fastapi_rate_limiting():
         response = client.get("/health")
         assert response.status_code == 200
 
-        # /api/strategy-configs is rate-limited (and auth-limited, returning 401 but not 429 initially)
-        response = client.get("/api/strategy-configs")
+        # /api/configs is rate-limited (and auth-limited, returning 401 but not 429 initially)
+        response = client.get("/api/configs")
         assert response.status_code == 401
 
-        response = client.get("/api/strategy-configs")
+        response = client.get("/api/configs")
         assert response.status_code == 401
 
-        response = client.get("/api/strategy-configs")
+        response = client.get("/api/configs")
         assert response.status_code == 429
         assert "Rate limit exceeded" in response.json().get("error", "") or "Too many requests" in response.json().get("detail", "")

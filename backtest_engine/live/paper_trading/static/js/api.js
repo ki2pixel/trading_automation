@@ -7,6 +7,10 @@ let csrfPromise = null;
 // Global fetch reference for interceptor
 const originalFetch = window.fetch;
 
+const FETCH_TIMEOUT_MS = 15000;
+export const PANIC_TIMEOUT_MS = 90000;
+const NOTIFIED_STATUSES = new Set([401, 403, 422, 429, 500, 503]);
+
 // Helper to verify same-origin destinations
 function isSameOrigin(url) {
     if (typeof url !== 'string') {
@@ -24,6 +28,39 @@ function isSameOrigin(url) {
     }
 }
 
+function getPathname(url) {
+    try {
+        return new URL(String(url), window.location.href).pathname;
+    } catch (e) {
+        return String(url).split('?')[0];
+    }
+}
+
+function setRequestHeader(options, name, value) {
+    if (!options.headers) {
+        options.headers = {};
+    }
+    if (typeof Headers !== 'undefined' && options.headers instanceof Headers) {
+        options.headers.set(name, value);
+    } else {
+        options.headers = { ...options.headers, [name]: value };
+    }
+}
+
+function parseRetryAfterHeader(value) {
+    if (value === null || value === undefined) return null;
+    const raw = String(value).trim();
+    if (!raw) return null;
+    if (/^\d+$/.test(raw)) {
+        return Number(raw);
+    }
+    const parsedDate = Date.parse(raw);
+    if (Number.isFinite(parsedDate)) {
+        return Math.max(0, Math.ceil((parsedDate - Date.now()) / 1000));
+    }
+    return null;
+}
+
 // Helper to get or retrieve CSRF token asynchronously — memoized to avoid parallel fetches
 export async function ensureCsrfToken() {
     if (cachedCsrfToken) return cachedCsrfToken;
@@ -31,9 +68,18 @@ export async function ensureCsrfToken() {
     csrfPromise = (async () => {
         try {
             const response = await originalFetch('/api/csrf-token');
+            if (response.status === 401) {
+                cachedCsrfToken = null;
+                window.location.href = '/login.html';
+                return '';
+            }
             if (response.ok) {
                 const data = await response.json();
-                cachedCsrfToken = data.csrf_token;
+                if (data && typeof data.csrf_token === 'string' && data.csrf_token.length > 0) {
+                    cachedCsrfToken = data.csrf_token;
+                } else {
+                    cachedCsrfToken = null;
+                }
             }
         } catch (e) {
             console.error("Failed to fetch CSRF token", e);
@@ -45,60 +91,102 @@ export async function ensureCsrfToken() {
     return csrfPromise;
 }
 
-const FETCH_TIMEOUT_MS = 15000;
-
-// Global fetch interceptor to handle session expiration (401), network errors, 500/503 and CSRF tokens
-window.fetch = async function(url, options = {}) {
+async function performFetch(url, options = {}, isCsrfRetry = false) {
     const method = (options.method || 'GET').toUpperCase();
-    if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(method) && url !== '/api/csrf-token' && isSameOrigin(url)) {
-        const csrf = await ensureCsrfToken();
-        options.headers = options.headers || {};
-        if (options.headers instanceof Headers) {
-            options.headers.set('X-CSRFToken', csrf);
+    const pathname = getPathname(url);
+    const sameOrigin = isSameOrigin(url);
+    const mutating = ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method);
+    const suppressErrorToast = options.suppressErrorToast === true;
+    const timeoutMs =
+        Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+            ? options.timeoutMs
+            : FETCH_TIMEOUT_MS;
+
+    const requestOptions = { ...options };
+    if (requestOptions.headers) {
+        if (typeof Headers !== 'undefined' && requestOptions.headers instanceof Headers) {
+            requestOptions.headers = new Headers(requestOptions.headers);
         } else {
-            options.headers['X-CSRFToken'] = csrf;
+            requestOptions.headers = { ...requestOptions.headers };
         }
     }
-    
+    delete requestOptions.timeoutMs;
+    delete requestOptions.suppressErrorToast;
+    delete requestOptions._csrfRetried;
+
+    const skipCsrf =
+        pathname === '/api/csrf-token' ||
+        pathname === '/api/login' ||
+        url === '/api/csrf-token' ||
+        url === '/api/login';
+
+    if (mutating && !skipCsrf && sameOrigin) {
+        const csrf = await ensureCsrfToken();
+        if (!csrf) {
+            if (!suppressErrorToast) {
+                showError("Security token unavailable. Please refresh the page.");
+            }
+            const err = new Error("CSRF token unavailable");
+            err.userNotified = !suppressErrorToast;
+            throw err;
+        }
+        setRequestHeader(requestOptions, 'X-CSRFToken', csrf);
+    }
+
     // Inject AbortController with timeout (skip for SSE/stream endpoints)
-    let timeoutId;
-    if (!options.signal && !String(url).includes('/logs/stream')) {
+    let timeoutId = null;
+    const sendOptions = { ...requestOptions };
+    if (!sendOptions.signal && !String(url).includes('/logs/stream')) {
         const controller = new AbortController();
-        options.signal = controller.signal;
-        timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+        sendOptions.signal = controller.signal;
+        timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     }
 
     let response;
     try {
-        response = await originalFetch(url, options);
+        response = await originalFetch(url, sendOptions);
     } catch (netError) {
-        if (timeoutId) clearTimeout(timeoutId);
-        if (netError.name === 'AbortError') {
-            showError("Request timed out. The server may be unreachable.");
-            throw netError;
+        if (netError && netError.name === 'AbortError') {
+            if (!suppressErrorToast) {
+                showError("Request timed out. The server may be unreachable.");
+            }
+        } else if (!suppressErrorToast) {
+            showError("Unable to contact the server. Please check your network connection.", netError);
         }
-        showError("Unable to contact the server. Please check your network connection.", netError);
+        if (netError && typeof netError === 'object') {
+            netError.userNotified = !suppressErrorToast;
+        }
         throw netError;
+    } finally {
+        if (timeoutId) clearTimeout(timeoutId);
     }
-    if (timeoutId) clearTimeout(timeoutId);
-    
+
+    if (response.status === 403 && mutating && !isCsrfRetry && sameOrigin) {
+        cachedCsrfToken = null;
+        const refreshed = await ensureCsrfToken();
+        if (!refreshed) {
+            if (!suppressErrorToast) {
+                showError("Access denied or CSRF token invalid/expired (403). Please refresh the page.");
+            }
+            return response;
+        }
+        const retryOptions = { ...options, _csrfRetried: true };
+        if (retryOptions.headers) {
+            if (typeof Headers !== 'undefined' && retryOptions.headers instanceof Headers) {
+                retryOptions.headers = new Headers(retryOptions.headers);
+            } else {
+                retryOptions.headers = { ...retryOptions.headers };
+            }
+        }
+        setRequestHeader(retryOptions, 'X-CSRFToken', refreshed);
+        return performFetch(url, retryOptions, true);
+    }
+
     if (response.status === 401) {
         window.location.href = '/login.html';
-    } else if (response.status === 403) {
-        if (method !== 'GET' && !options._csrfRetried) {
-            cachedCsrfToken = null;
-            await ensureCsrfToken();
-            options._csrfRetried = true;
-            if (options.headers instanceof Headers) {
-                options.headers.set('X-CSRFToken', cachedCsrfToken);
-            } else if (options.headers) {
-                options.headers['X-CSRFToken'] = cachedCsrfToken;
-            }
-            delete options.signal;
-            return window.fetch(url, options);
-        }
+    } else if (!suppressErrorToast && response.status === 403) {
         showError("Access denied or CSRF token invalid/expired (403). Please refresh the page.");
-    } else if (response.status === 422) {
+    } else if (!suppressErrorToast && response.status === 422) {
         try {
             const errData = await response.clone().json();
             let errMsg = "Data validation error (422).";
@@ -114,21 +202,36 @@ window.fetch = async function(url, options = {}) {
         } catch (e) {
             showError("Data validation error (422).");
         }
-    } else if (response.status === 500) {
+    } else if (!suppressErrorToast && response.status === 500) {
         showError("An internal server error occurred (500).");
-    } else if (response.status === 503) {
+    } else if (!suppressErrorToast && response.status === 503) {
         showError("The service is temporarily unavailable (503).");
-    } else if (response.status === 429) {
+    } else if (!suppressErrorToast && response.status === 429) {
         showError("Too many requests. Please wait a moment before retrying (429).");
     }
-    
+
     return response;
+}
+
+// Global fetch interceptor to handle session expiration (401), network errors, 500/503 and CSRF tokens
+window.fetch = async function(url, options = {}) {
+    return performFetch(url, options, Boolean(options && options._csrfRetried));
 };
 
-async function fetchJsonOk(url) {
-    const res = await fetch(url);
+export function isErrorStatusAlreadyNotified(status) {
+    return NOTIFIED_STATUSES.has(status);
+}
+
+async function fetchJsonOk(url, options = {}) {
+    const res = await fetch(url, options);
     if (!res.ok) {
-        throw new Error(`HTTP ${res.status} for ${url}`);
+        const err = new Error(`HTTP ${res.status} for ${url}`);
+        err.status = res.status;
+        err.userNotified = NOTIFIED_STATUSES.has(res.status) && !(options && options.suppressErrorToast === true);
+        err.retryAfterSeconds = parseRetryAfterHeader(
+            res.headers && typeof res.headers.get === 'function' ? res.headers.get('Retry-After') : null
+        );
+        throw err;
     }
     return await res.json();
 }
@@ -201,34 +304,55 @@ export async function getEvaluations(limit = 100, offset = 0, cursorTimestamp = 
     return await fetchJsonOk(url);
 }
 
-export async function getHeartbeat() {
-    return await fetchJsonOk('/api/status/heartbeat');
+export async function getHeartbeat(options = {}) {
+    return await fetchJsonOk('/api/status/heartbeat', options);
 }
 
-export async function getKillSwitchStatus() {
-    return await fetchJsonOk('/api/status/kill-switch');
+export async function getKillSwitchStatus(options = {}) {
+    return await fetchJsonOk('/api/status/kill-switch', options);
 }
 
 export async function executePanic() {
     return await fetch('/api/control/panic', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        timeoutMs: PANIC_TIMEOUT_MS,
+        suppressErrorToast: true
     });
 }
 
 export async function resumeTrading() {
     return await fetch('/api/control/resume', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        suppressErrorToast: true
     });
 }
 
 export async function getPerformanceMetrics(ticker) {
-    const res = await fetch(`/api/performance/metrics?ticker=${encodeURIComponent(ticker)}`);
-    return await res.json();
+    const data = await fetchJsonOk(`/api/performance/metrics?ticker=${encodeURIComponent(ticker)}`);
+    if (
+        !data ||
+        typeof data !== 'object' ||
+        !Array.isArray(data.strategy_curve) ||
+        !Array.isArray(data.buy_hold_curve)
+    ) {
+        throw new Error('Invalid performance metrics payload');
+    }
+    for (const field of ['win_rate', 'max_drawdown', 'current_drawdown', 'net_profit', 'total_trades']) {
+        if (typeof data[field] !== 'number' || !Number.isFinite(data[field])) {
+            throw new Error(`Invalid performance metrics field: ${field}`);
+        }
+    }
+    return data;
 }
 
 export async function getCandles(ticker) {
-    const res = await fetch(`/api/candles?ticker=${encodeURIComponent(ticker)}`);
-    return await res.json();
+    const data = await fetchJsonOk(`/api/candles?ticker=${encodeURIComponent(ticker)}`);
+    if (!Array.isArray(data)) {
+        throw new Error('Invalid candles payload');
+    }
+    return data;
 }

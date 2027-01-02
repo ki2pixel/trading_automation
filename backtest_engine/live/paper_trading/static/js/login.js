@@ -39,8 +39,18 @@ if (loginForm) {
             if (response.status === 429) {
                 errorAlert.textContent = 'Too many login attempts. Please wait 5 minutes and try again.';
             } else {
-                const data = await response.json();
-                errorAlert.textContent = data.message || 'Invalid username or password.';
+                let data = null;
+                try {
+                    data = await response.json();
+                } catch (_) {
+                    data = null;
+                }
+                const serverMessage = data && (data.message || data.detail || data.error);
+                if (response.status >= 500) {
+                    errorAlert.textContent = serverMessage || 'Authentication service unavailable. Please try again later.';
+                } else {
+                    errorAlert.textContent = serverMessage || 'Invalid username or password.';
+                }
             }
             errorAlert.style.display = 'block';
             passwordInput.value = '';
@@ -48,6 +58,7 @@ if (loginForm) {
     } catch (err) {
         errorAlert.textContent = 'Server connection error. Please try again.';
         errorAlert.style.display = 'block';
+        passwordInput.value = '';
     } finally {
         submitBtn.disabled = false;
         submitBtn.textContent = 'Log In';

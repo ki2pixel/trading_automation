@@ -115,7 +115,9 @@ from backtest_engine.live.paper_trading.api import (
     verify_session_token_with_jti,
     get_hmac_secret,
     _is_session_revoked,
+    _is_session_in_rotation_grace,
     _revoke_session,
+    _rotate_session,
     SessionStoreUnavailable,
 )
 from backtest_engine.live.paper_trading.api import SESSION_TTL_SECONDS, SESSION_REFRESH_WINDOW
@@ -134,6 +136,7 @@ class CookieSessionAuthMiddleware(BaseHTTPMiddleware):
         session_token = request.cookies.get("paper_trader_session")
 
         authenticated = False
+        rotation_grace = False
         username = None
         token_expires = None
         jti = None
@@ -145,13 +148,15 @@ class CookieSessionAuthMiddleware(BaseHTTPMiddleware):
             if valid:
                 try:
                     revoked = await _is_session_revoked(jti)
+                    if revoked:
+                        rotation_grace = await _is_session_in_rotation_grace(jti)
+                    authenticated = (not revoked) or rotation_grace
                 except SessionStoreUnavailable:
                     logger.error("[Session] Revocation store unavailable; rejecting request.")
                     return JSONResponse(
                         content={"detail": "Authentication service unavailable"},
                         status_code=503,
                     )
-                authenticated = not revoked
 
         if not authenticated:
             # For API requests, return JSON 401
@@ -162,14 +167,23 @@ class CookieSessionAuthMiddleware(BaseHTTPMiddleware):
                     media_type="application/json"
                 )
             # For pages, redirect to login
+            is_prod = os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("RENDER") is not None
             response = RedirectResponse(url="/login.html", status_code=303)
-            response.delete_cookie(key="paper_trader_session", path="/")
+            response.delete_cookie(
+                key="paper_trader_session",
+                path="/",
+                secure=is_prod,
+                httponly=True,
+                samesite="strict",
+            )
             return response
 
         response = await call_next(request)
 
-        # Sliding rotation: atomically revoke the old jti, then emit a fresh token.
-        if authenticated and token_expires and username and jti and response.status_code < 500:
+        # Sliding rotation: atomically revoke the old jti with a short grace
+        # window, then emit a fresh token. Requests already authenticated via
+        # the grace window must not rotate again.
+        if authenticated and not rotation_grace and token_expires and username and jti and response.status_code < 500:
             remaining = token_expires - int(time.time())
             if 0 < remaining < SESSION_REFRESH_WINDOW:
                 new_expires = int(time.time()) + SESSION_TTL_SECONDS
@@ -177,11 +191,9 @@ class CookieSessionAuthMiddleware(BaseHTTPMiddleware):
                     username, new_expires, get_hmac_secret()
                 )
                 try:
-                    rotated = await _revoke_session(
-                        jti, remaining, only_if_new=True
-                    )
+                    rotated = await _rotate_session(jti, remaining)
                 except SessionStoreUnavailable:
-                    logger.error("[Session] Rotation revocation unavailable; rejecting request.")
+                    logger.error("[Session] Rotation unavailable; rejecting request.")
                     return JSONResponse(
                         content={"detail": "Authentication service unavailable"},
                         status_code=503,
@@ -209,9 +221,9 @@ class CSRFMiddleware(BaseHTTPMiddleware):
 
     Sets a `csrftoken` cookie (HttpOnly=True so JS cannot read it directly).
     Verifies that mutating requests (POST/PUT/DELETE/PATCH) carry a
-    matching X-CSRFToken header. Login, logout and csrf-token endpoints are exempt.
+    matching X-CSRFToken header. Login and csrf-token endpoints are exempt.
     """
-    EXEMPT_PATHS = frozenset({"/api/login", "/api/logout", "/api/csrf-token"})
+    EXEMPT_PATHS = frozenset({"/api/login", "/api/csrf-token"})
     MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 
     async def dispatch(self, request: Request, call_next):
@@ -261,19 +273,23 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         return response
 
     def _ensure_csrf_cookie(self, request: Request, response: Response):
-        """Set CSRF cookie if not already present on the request."""
-        if not request.cookies.get("csrftoken"):
-            is_prod = os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("RENDER") is not None
-            csrf_token = secrets.token_hex(32)
-            response.set_cookie(
-                key="csrftoken",
-                value=csrf_token,
-                max_age=30 * 24 * 3600,
-                path="/",
-                httponly=True,  # JS cannot read this cookie directly
-                secure=is_prod,
-                samesite="strict"
-            )
+        """Set CSRF cookie if not already present on request or response."""
+        if request.cookies.get("csrftoken"):
+            return
+        for header_name, header_value in getattr(response, "raw_headers", []):
+            if header_name.lower() == b"set-cookie" and b"csrftoken=" in header_value.lower():
+                return
+        is_prod = os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("RENDER") is not None
+        csrf_token = secrets.token_hex(32)
+        response.set_cookie(
+            key="csrftoken",
+            value=csrf_token,
+            max_age=30 * 24 * 3600,
+            path="/",
+            httponly=True,  # JS cannot read this cookie directly
+            secure=is_prod,
+            samesite="strict"
+        )
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -282,6 +298,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             "script-src 'self'; "
@@ -290,8 +307,13 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "font-src 'self'; "
             "connect-src 'self'; "
             "object-src 'none'; "
-            "base-uri 'none'"
+            "base-uri 'none'; "
+            "frame-ancestors 'none'; "
+            "form-action 'self'"
         )
+        normalized_path = request.url.path.rstrip("/") or "/"
+        if normalized_path.startswith("/api/") and normalized_path != "/api/logs/stream":
+            response.headers["Cache-Control"] = "no-store"
         is_prod = os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("RENDER") is not None
         if is_prod:
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
@@ -361,6 +383,24 @@ class RedisRateLimiterMiddleware(BaseHTTPMiddleware):
             await asyncio.wait_for(redis_client.expire(key, window), timeout=2.0)
         return int(current_requests)
 
+    @staticmethod
+    async def _retry_after_seconds(
+        redis_client: Any,
+        key: str,
+        fallback_window: int,
+    ) -> int:
+        """Return the remaining window TTL for Retry-After, with a safe fallback."""
+        ttl_fn = getattr(redis_client, "ttl", None)
+        if callable(ttl_fn):
+            try:
+                raw_ttl = await asyncio.wait_for(ttl_fn(key), timeout=2.0)
+                ttl = int(raw_ttl)
+                if ttl > 0:
+                    return ttl
+            except Exception:
+                pass
+        return max(1, int(fallback_window))
+
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         if len(path) > 1:
@@ -407,12 +447,14 @@ class RedisRateLimiterMiddleware(BaseHTTPMiddleware):
                 )
 
                 if current_requests > limit:
+                    retry_after = await self._retry_after_seconds(redis_client, key, window)
                     logging.getLogger("trading_audit").warning(
                         f"Rate limit exceeded: IP={client_ip}, path={path}, requests={current_requests}, limit={limit}"
                     )
                     return JSONResponse(
                         content={"detail": "Too many requests. Please try again later."},
-                        status_code=429
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
                     )
             except Exception as e:
                 # Fail open to prevent complete outage if Redis is down

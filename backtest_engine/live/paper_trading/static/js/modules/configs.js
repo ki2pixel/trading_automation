@@ -1,7 +1,8 @@
 import { 
     getConfigs, 
     updateConfig, 
-    toggleConfig 
+    toggleConfig,
+    isErrorStatusAlreadyNotified
 } from '../api.js';
 
 import { 
@@ -204,11 +205,15 @@ export const fetchConfigs = async (forceRefresh = false) => {
                         cachedConfigs = null; // Invalidate cache
                         fetchConfigs(); // reload statuses
                     } else {
-                        showError('Failed to toggle strategy status.', `Status code: ${res.status}`);
+                        if (!isErrorStatusAlreadyNotified(res.status)) {
+                            showError('Failed to toggle strategy status.', `Status code: ${res.status}`);
+                        }
                         e.target.checked = !isActive;
                     }
                 } catch(err) {
-                    showError('An error occurred while toggling strategy status.', err);
+                    if (!(err && err.userNotified)) {
+                        showError('An error occurred while toggling strategy status.', err);
+                    }
                     e.target.checked = !isActive;
                 }
             });
@@ -314,10 +319,14 @@ export const initConfigsModule = () => {
                 cachedConfigs = null;
                 fetchConfigs();
             } else {
-                showError('Failed to update configuration.', `Status code: ${res.status}`);
+                if (!isErrorStatusAlreadyNotified(res.status)) {
+                    showError('Failed to update configuration.', `Status code: ${res.status}`);
+                }
             }
         } catch (err) {
-            showError('An error occurred while updating the configuration.', err);
+            if (!(err && err.userNotified)) {
+                showError('An error occurred while updating the configuration.', err);
+            }
         } finally {
             setButtonLoading(submitBtn, false);
         }

@@ -298,18 +298,48 @@ export const initLogsSSE = () => {
     }
     
     let evtSource = null;
+    let retryTimerId = null;
     let sseErrorCount = 0;
     const MAX_SSE_ERRORS = 5;
+    const SSE_RETRY_DELAY_MS = 30000;
     let lastSeqReceived = 0;
+    let lastBootId = null;
+
+    const clearRetryTimer = () => {
+        if (retryTimerId !== null) {
+            clearTimeout(retryTimerId);
+            retryTimerId = null;
+        }
+    };
+
+    const closeEventSource = () => {
+        if (!evtSource) return;
+        const source = evtSource;
+        evtSource = null;
+        source.onerror = null;
+        source.onopen = null;
+        source.onmessage = null;
+        source.close();
+    };
 
     const handleSseMessage = (event) => {
         try {
             const data = JSON.parse(event.data);
 
+            if (data.boot_id !== undefined && data.boot_id !== null) {
+                if (lastBootId !== null && data.boot_id !== lastBootId) {
+                    // Backend restarted and its monotonic seq counter reset.
+                    lastSeqReceived = 0;
+                }
+                lastBootId = data.boot_id;
+            }
+
             // Deduplicate by monotonic seq number — ignore replayed buffer on reconnect
-            if (data.seq <= lastSeqReceived) return;
+            if (typeof data.seq !== 'number' || data.seq <= lastSeqReceived) return;
             lastSeqReceived = data.seq;
-            const levelClass = data.level.toLowerCase(); // 'info', 'warning', 'error'
+            const rawLevel = String(data.level || 'info').toLowerCase();
+            // CRITICAL alerts follow the ERROR filter/theme group.
+            const levelClass = rawLevel === 'critical' ? 'error' : rawLevel;
             
             const date = new Date(data.timestamp);
             const timeStr = date.toLocaleTimeString('en-US') + '.' + String(date.getMilliseconds()).padStart(3, '0');
@@ -347,12 +377,16 @@ export const initLogsSSE = () => {
     };
 
     const startSSE = () => {
-        evtSource = new EventSource('/api/logs/stream');
+        if (document.hidden || evtSource) return;
+        clearRetryTimer();
+        const source = new EventSource('/api/logs/stream');
+        evtSource = source;
 
-        evtSource.onerror = async () => {
+        source.onerror = async () => {
+            if (evtSource !== source) return;
             sseErrorCount++;
             if (sseErrorCount >= MAX_SSE_ERRORS) {
-                evtSource.close();
+                closeEventSource();
                 try {
                     const authRes = await fetch('/api/status/heartbeat');
                     if (authRes.status === 401) {
@@ -360,40 +394,49 @@ export const initLogsSSE = () => {
                         return;
                     }
                 } catch (_) { /* network down */ }
+                if (document.hidden || evtSource || retryTimerId !== null) return;
                 showError("Log stream connection lost after multiple failures. Retrying in 30s...");
-                setTimeout(() => {
-                    sseErrorCount = 0;
-                    startSSE();
-                }, 30000);
+                retryTimerId = setTimeout(() => {
+                    retryTimerId = null;
+                    if (!document.hidden) {
+                        sseErrorCount = 0;
+                        startSSE();
+                    }
+                }, SSE_RETRY_DELAY_MS);
             } else if (sseErrorCount === 1) {
                 showError("Log stream connection lost. Attempting to reconnect...");
             }
         };
 
-        evtSource.onopen = () => {
+        source.onopen = () => {
+            if (evtSource !== source) return;
             if (sseErrorCount > 0) {
                 showToast("Log stream connection established.", "success");
                 sseErrorCount = 0;
             }
         };
 
-        evtSource.onmessage = handleSseMessage;
+        source.onmessage = handleSseMessage;
     };
 
     // Pause SSE when tab is hidden, resume on visibility
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
-            if (evtSource) {
-                evtSource.close();
-                evtSource = null;
-            }
-        } else {
-            if (!evtSource) {
-                sseErrorCount = 0;
-                startSSE();
-            }
+            closeEventSource();
+            clearRetryTimer();
+        } else if (!evtSource) {
+            clearRetryTimer();
+            sseErrorCount = 0;
+            startSSE();
         }
     });
 
-    startSSE();
+    window.addEventListener('pagehide', () => {
+        clearRetryTimer();
+        closeEventSource();
+    });
+
+    if (!document.hidden) {
+        startSSE();
+    }
 };

@@ -59,7 +59,7 @@ def test_protected_endpoints_redirects_to_login():
 
 def test_protected_api_endpoints_return_401():
     # status endpoint returns 401 JSON directly, no redirect
-    response = client.get("/api/status", follow_redirects=False)
+    response = client.get("/api/status/heartbeat", follow_redirects=False)
     assert response.status_code == 401
     assert response.json() == {"detail": "Unauthorized"}
 
@@ -109,11 +109,20 @@ def test_login_logout_flow_and_authenticated_access():
     # Since index.html exists in static folder, it should return 200
     assert response.status_code == 200
 
-    # 3. Logout to clear session
-    response = client.post("/api/logout", follow_redirects=False)
+    # 3. Logout to clear session (CSRF token + JSON Content-Type required)
+    csrf_resp = client.get("/api/csrf-token")
+    assert csrf_resp.status_code == 200
+    csrf_token = client.cookies.get("csrftoken") or csrf_resp.json()["csrf_token"]
+    response = client.post(
+        "/api/logout",
+        json={},
+        headers={"X-CSRFToken": csrf_token},
+        follow_redirects=False,
+    )
     assert response.status_code == 303
     assert response.headers["Location"] == "/login.html"
 
-    # Cookie should be deleted/expired in response headers
+    # Cookies should be deleted/expired in response headers
     cookie_headers = response.headers.get("set-cookie", "")
     assert "paper_trader_session=;" in cookie_headers or 'Max-Age=0' in cookie_headers or 'expires=Thursday, 01-Jan-1970 00:00:00 GMT' in cookie_headers
+    assert "csrftoken=" in cookie_headers

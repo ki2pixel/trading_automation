@@ -144,9 +144,10 @@ class TestCSRFProtection:
         assert response.json()["status"] == "success"
 
     @patch.dict(os.environ, {"PAPER_TRADER_USER": "test_user", "PAPER_TRADER_PASSWORD": "test_password"})
-    def test_csrf_exempt_logout(self):
-        """POST to /api/logout should work without CSRF token (exempt)."""
-        # Login first
+    def test_logout_requires_csrf_token_and_json_content_type(self):
+        """Logout is no longer CSRF-exempt and enforces JSON Content-Type."""
+        # Given: an authenticated client
+        client.cookies.clear()
         login_resp = client.post("/api/login", json={
             "username": "test_user",
             "password": "test_password"
@@ -154,13 +155,37 @@ class TestCSRFProtection:
         session = login_resp.cookies.get("paper_trader_session")
         client.cookies.set("paper_trader_session", session)
 
-        # Clear only the CSRF cookie
-        if "csrftoken" in client.cookies:
-            client.cookies.delete("csrftoken")
+        csrf_resp = client.get("/api/csrf-token")
+        assert csrf_resp.status_code == 200
+        csrf_token = client.cookies.get("csrftoken") or csrf_resp.json()["csrf_token"]
 
-        response = client.post("/api/logout", follow_redirects=False)
-        # Logout is exempt from CSRF
+        # When: logout without X-CSRFToken header
+        missing_csrf = client.post("/api/logout", json={}, follow_redirects=False)
+        # Then: rejected before reaching the endpoint
+        assert missing_csrf.status_code == 403
+
+        # When: logout without application/json Content-Type even with CSRF header
+        wrong_content_type = client.post(
+            "/api/logout",
+            content="",
+            headers={"X-CSRFToken": csrf_token},
+            follow_redirects=False,
+        )
+        # Then: rejected by the Content-Type guard
+        assert wrong_content_type.status_code == 415
+
+        # When: logout with both a valid CSRF token and JSON Content-Type
+        response = client.post(
+            "/api/logout",
+            json={},
+            headers={"X-CSRFToken": csrf_token},
+            follow_redirects=False,
+        )
+        # Then: succeeds and clears both cookies
         assert response.status_code == 303
+        set_cookie = response.headers.get("set-cookie", "")
+        assert "paper_trader_session=" in set_cookie
+        assert "csrftoken=" in set_cookie
 
     @patch.dict(os.environ, {"PAPER_TRADER_USER": "test_user", "PAPER_TRADER_PASSWORD": "test_password"})
     def test_post_without_csrf_header_returns_403(self):

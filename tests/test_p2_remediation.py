@@ -562,7 +562,16 @@ def test_aud34_sliding_rotation_revokes_old_jti_and_accepts_only_new_token():
         new_token = response.cookies.get("paper_trader_session")
         assert new_token and new_token != old_token
         assert f"session_revoked:{old_jti}" in fake_redis.keys
+        assert f"session_rotated:{old_jti}" in fake_redis.keys
 
+        # Concurrent request using the old jti is accepted during the grace window
+        old_grace = TestClient(app).get(
+            "/api/protected", cookies={"paper_trader_session": old_token}
+        )
+        assert old_grace.status_code == 200
+
+        # Once the grace window expires, the revoked jti is rejected immediately
+        fake_redis.keys.discard(f"session_rotated:{old_jti}")
         old_retry = TestClient(app).get(
             "/api/protected", cookies={"paper_trader_session": old_token}
         )

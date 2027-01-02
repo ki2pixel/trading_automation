@@ -302,7 +302,7 @@ export const fetchHeartbeat = async () => {
     const statusText = systemStatus ? systemStatus.querySelector('span') : null;
 
     try {
-        const data = await getHeartbeat();
+        const data = await getHeartbeat({ suppressErrorToast: true });
         
         if (systemStatus && statusIndicator && statusText) {
             systemStatus.classList.remove('offline');
@@ -344,7 +344,7 @@ export const fetchHeartbeat = async () => {
         lastEvaluationTime = data.last_evaluation_time;
         lastPriceTime = data.last_price_time;
 
-        return changed;
+        return { ok: true, ...changed };
     } catch(e) {
         console.error("Error fetching heartbeat status", e);
         if (systemStatus && statusIndicator && statusText) {
@@ -358,7 +358,14 @@ export const fetchHeartbeat = async () => {
             const container = document.getElementById(`hb-${source}-container`);
             if (container) container.title = `${source.toUpperCase()} Price Feed: OFFLINE`;
         });
-        return { transactions: true, evaluations: true, price: true };
+        return {
+            ok: false,
+            transactions: false,
+            evaluations: false,
+            price: false,
+            status: e && e.status ? e.status : null,
+            retryAfterSeconds: e && e.retryAfterSeconds ? e.retryAfterSeconds : null
+        };
     }
 };
 
@@ -394,7 +401,7 @@ export const renderKillSwitchStatus = (data) => {
 
 export const fetchKillSwitchStatus = async () => {
     try {
-        const data = await getKillSwitchStatus();
+        const data = await getKillSwitchStatus({ suppressErrorToast: true });
         renderKillSwitchStatus(data);
         return data;
     } catch (err) {
@@ -408,6 +415,45 @@ export const fetchKillSwitchStatus = async () => {
     }
 };
 
+const setModalError = (elementId, message) => {
+    const el = document.getElementById(elementId);
+    if (!el) return;
+    if (message) {
+        el.textContent = message;
+        el.style.display = 'block';
+    } else {
+        el.textContent = '';
+        el.style.display = 'none';
+    }
+};
+
+const formatPanicFailureMessage = (data, status) => {
+    const detail =
+        (data && (data.detail || data.error || data.message)) ||
+        `Status code: ${status}`;
+    const failedPositions = data && Array.isArray(data.failed_positions) ? data.failed_positions : [];
+    if (failedPositions.length === 0) {
+        return String(detail);
+    }
+    const rendered = failedPositions.map((position) => {
+        if (typeof position === 'string') return position;
+        if (!position || typeof position !== 'object') return 'Unknown position';
+        const asset = position.asset || 'Unknown asset';
+        const strategy = position.strategy_name ? ` (${position.strategy_name})` : '';
+        const reason = position.error || position.status || 'not liquidated';
+        return `${asset}${strategy}: ${reason}`;
+    });
+    return `${detail} — Non-liquidated positions: ${rendered.join('; ')}`;
+};
+
+const refreshCriticalState = async () => {
+    await Promise.all([
+        fetchKillSwitchStatus(),
+        fetchPositions(),
+        fetchPortfolio()
+    ]);
+};
+
 export const initResumeButton = () => {
     const resumeBtn = document.getElementById('resume-btn');
     const resumeModal = document.getElementById('resume-modal');
@@ -417,6 +463,7 @@ export const initResumeButton = () => {
     if (!resumeBtn || !resumeModal || !cancelBtn || !executeBtn || !confirm) return;
 
     setupModalAccessibility(resumeModal, '.close-modal, #cancel-resume-btn', '#cancel-resume-btn');
+    let resumeInFlight = false;
 
     const closeModal = () => {
         resumeModal.style.display = 'none';
@@ -432,6 +479,7 @@ export const initResumeButton = () => {
     resumeBtn.addEventListener('click', () => {
         resumeModal.triggerElement = resumeBtn;
         resumeModal.style.display = 'flex';
+        setModalError('resume-error', '');
         confirm.checked = false;
         updateConfirmation();
         setTimeout(() => {
@@ -442,23 +490,37 @@ export const initResumeButton = () => {
     confirm.addEventListener('change', updateConfirmation);
 
     executeBtn.addEventListener('click', async () => {
+        if (resumeInFlight) return;
+        resumeInFlight = true;
+        setModalError('resume-error', '');
         setButtonLoading(executeBtn, true, 'RESUMING...');
+        let resumed = false;
 
         try {
             const res = await resumeTrading();
+            let data = null;
+            try {
+                data = await res.json();
+            } catch (_) {
+                data = null;
+            }
             if (!res.ok) {
-                const error = await res.json().catch(() => ({}));
-                showError('Trading could not be resumed.', error.detail || `Status code: ${res.status}`);
+                const message = (data && (data.detail || data.error || data.message)) || `Status code: ${res.status}`;
+                setModalError('resume-error', `Trading could not be resumed: ${message}`);
                 return;
             }
 
-            await res.json();
             closeModal();
-            await fetchKillSwitchStatus();
             showToast('Trading resumed after Kill Switch reconciliation.', 'success');
+            resumed = true;
         } catch (err) {
-            showError('An error occurred while resuming trading.', err);
+            const message = err && err.name === 'AbortError'
+                ? 'Resume request timed out. The server may still be processing.'
+                : 'An error occurred while resuming trading.';
+            setModalError('resume-error', message);
         } finally {
+            await fetchKillSwitchStatus();
+            resumeInFlight = false;
             setButtonLoading(executeBtn, false);
             updateConfirmation();
         }
@@ -476,10 +538,12 @@ export const initPanicButton = (onPanicSuccess) => {
     if (!panicBtn || !panicModal || !cancelBtn || !executeBtn || !confirm1 || !confirm2) return;
     
     setupModalAccessibility(panicModal, '.close-modal, #cancel-panic-btn', '#cancel-panic-btn');
+    let panicInFlight = false;
     
     panicBtn.addEventListener('click', () => {
         panicModal.triggerElement = panicBtn;
         panicModal.style.display = 'flex';
+        setModalError('panic-error', '');
         confirm1.checked = false;
         confirm2.checked = false;
         executeBtn.disabled = true;
@@ -503,28 +567,51 @@ export const initPanicButton = (onPanicSuccess) => {
     };
     
     executeBtn.addEventListener('click', async () => {
+        if (panicInFlight) return;
+        panicInFlight = true;
+        setModalError('panic-error', '');
         setButtonLoading(executeBtn, true, 'LIQUIDATING...');
+        let succeeded = false;
         
         try {
             const res = await executePanic();
-            if (res.ok) {
-                const data = await res.json();
-                showToast(`Emergency liquidation successful! ${data.closed_positions_count} positions closed.`, 'success');
-                closeModal();
-                
-                invalidateChartCache();
-                
-                if (onPanicSuccess) {
-                    onPanicSuccess();
-                }
-                
-                await fetchKillSwitchStatus();
-            } else {
-                showError('Emergency liquidation failed.', `Status code: ${res.status}`);
+            let data = null;
+            try {
+                data = await res.json();
+            } catch (_) {
+                data = null;
             }
-        } catch(err) {
-            showError('An error occurred during emergency liquidation.', err);
+
+            if (res.ok && data && data.status !== 'partial_failure' && data.status !== 'failure') {
+                const closedCount = Number.isFinite(Number(data.closed_positions_count))
+                    ? Number(data.closed_positions_count)
+                    : 0;
+                showToast(`Emergency liquidation successful! ${closedCount} positions closed.`, 'success');
+                closeModal();
+                invalidateChartCache();
+                await refreshCriticalState();
+                succeeded = true;
+                if (onPanicSuccess) {
+                    await onPanicSuccess();
+                }
+            } else {
+                setModalError('panic-error', formatPanicFailureMessage(data, res.status));
+            }
+        } catch (err) {
+            if (err && err.name === 'AbortError') {
+                setModalError(
+                    'panic-error',
+                    'Emergency liquidation request timed out. The server may still be processing; refreshing status.'
+                );
+            } else {
+                const message = err && err.message ? err.message : 'An error occurred during emergency liquidation.';
+                setModalError('panic-error', message);
+            }
         } finally {
+            if (!succeeded) {
+                await refreshCriticalState();
+            }
+            panicInFlight = false;
             setButtonLoading(executeBtn, false);
             checkConfirmation();
         }

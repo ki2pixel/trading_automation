@@ -30,7 +30,12 @@ import {
     invalidateChartCache 
 } from './js/chart.js';
 
-let pollingInterval = null;
+const BASE_POLLING_INTERVAL_MS = 10000;
+const MAX_POLLING_BACKOFF_MS = 120000;
+const CHART_REFRESH_MIN_INTERVAL_MS = 30000;
+let pollingTimerId = null;
+let pollingFailures = 0;
+let lastChartRefreshAt = 0;
 let isLoading = false;
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -79,18 +84,15 @@ document.addEventListener('DOMContentLoaded', () => {
     initPerformanceDatePicker();
     
     initPanicButton(async () => {
-        // Callback on panic success
+        // Callback on panic success; critical state was already refreshed by the handler.
         resetTxPagination();
         invalidateConfigsCache();
-        
-        // Priority 1: Critical state (serialized)
-        await Promise.all([fetchPortfolio(), fetchPositions(), fetchKillSwitchStatus()]);
-        
-        // Priority 2: Historical data (serialized after priority 1)
+
+        // Priority 2: Historical data (serialized after critical state)
         await fetchTransactions();
         const selector = document.getElementById('asset-selector');
         if (selector && selector.value) {
-            await loadChart(selector.value);
+            await loadChart(selector.value, true);
         }
     });
 
@@ -100,7 +102,9 @@ document.addEventListener('DOMContentLoaded', () => {
         logoutBtn.addEventListener('click', async () => {
             try {
                 const response = await fetch('/api/logout', {
-                    method: 'POST'
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}'
                 });
                 if (response.redirected) {
                     window.location.href = response.url;
@@ -168,70 +172,126 @@ document.addEventListener('DOMContentLoaded', () => {
     startPolling();
 });
 
-const startPolling = () => {
-    if (pollingInterval) clearInterval(pollingInterval);
-    pollingInterval = setInterval(runPollingCycle, 10000);
+const isViewActive = (viewId) => {
+    const section = document.getElementById(viewId);
+    return Boolean(section && section.classList.contains('active'));
+};
+
+const scheduleNextPolling = (delayMs) => {
+    stopPolling();
+    pollingTimerId = setTimeout(() => {
+        pollingTimerId = null;
+        runPollingCycle();
+    }, Math.max(0, delayMs));
+};
+
+const startPolling = (delayMs = BASE_POLLING_INTERVAL_MS) => {
+    scheduleNextPolling(delayMs);
 };
 
 const stopPolling = () => {
-    if (pollingInterval) {
-        clearInterval(pollingInterval);
-        pollingInterval = null;
+    if (pollingTimerId !== null) {
+        clearTimeout(pollingTimerId);
+        pollingTimerId = null;
     }
+};
+
+const computePollingDelay = (failureCount, retryAfterSeconds = null) => {
+    const exponent = Math.max(0, failureCount - 1);
+    const backoff = Math.min(
+        BASE_POLLING_INTERVAL_MS * Math.pow(2, exponent),
+        MAX_POLLING_BACKOFF_MS
+    );
+    const retryAfterMs =
+        Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+            ? retryAfterSeconds * 1000
+            : 0;
+    return Math.max(backoff, retryAfterMs);
 };
 
 const runPollingCycle = async () => {
     if (document.hidden) {
         return;
     }
-    if (isLoading) return;
+    if (isLoading) {
+        scheduleNextPolling(BASE_POLLING_INTERVAL_MS);
+        return;
+    }
     isLoading = true;
+    let nextDelay = BASE_POLLING_INTERVAL_MS;
     try {
         const changed = await fetchHeartbeat();
+        if (!changed || changed.ok === false) {
+            pollingFailures += 1;
+            nextDelay = computePollingDelay(
+                pollingFailures,
+                changed ? changed.retryAfterSeconds : null
+            );
+            // Heartbeat failure: do not cascade into data/chart requests.
+            // The Kill Switch status is still refreshed with a single request.
+            await fetchKillSwitchStatus();
+            return;
+        }
+        pollingFailures = 0;
+
         await fetchKillSwitchStatus();
-        
-        // Refresh configs if configs view is active
-        const configsTab = document.getElementById('configs');
-        if (configsTab && configsTab.classList.contains('active')) {
+
+        // Refresh configs only if the configs view is active
+        if (isViewActive('configs')) {
             await fetchConfigs(true);
         }
-        
-        // Refresh positions/portfolio if prices or transactions updated
-        if (changed.price || changed.transactions) {
+
+        const dashboardActive = isViewActive('dashboard');
+        if (dashboardActive && (changed.price || changed.transactions)) {
             await fetchPortfolio();
             await fetchPositions();
         }
-        
-        // Refresh evaluations if new evaluations are available
-        if (changed.evaluations) {
+
+        // Refresh evaluations only if the evaluations view is active
+        if (changed.evaluations && isViewActive('evaluations')) {
             await fetchEvaluations();
         }
-        
+
         // Refresh transactions if transactions view is active
         if (changed.transactions) {
             invalidateChartCache();
-            const txTab = document.getElementById('transactions');
-            if (txTab && txTab.classList.contains('active')) {
+            if (isViewActive('transactions')) {
                 await fetchTransactions();
             }
         }
-        
-        // If an asset is currently selected, refresh its chart and metrics
+
+        // If the dashboard is visible and an asset is selected, refresh chart/metrics
+        // while throttling the 3 chart calls to stay under the API rate-limit quota.
         const selector = document.getElementById('asset-selector');
-        if (selector && selector.value) {
+        if (dashboardActive && selector && selector.value) {
             if (changed.price || changed.transactions) {
-                await loadChart(selector.value, false);
+                const now = Date.now();
+                if (now - lastChartRefreshAt >= CHART_REFRESH_MIN_INTERVAL_MS) {
+                    lastChartRefreshAt = now;
+                    await loadChart(selector.value, false);
+                }
             }
         }
     } catch (e) {
         console.error("Error in polling cycle", e);
+        pollingFailures += 1;
+        nextDelay = computePollingDelay(
+            pollingFailures,
+            e && e.retryAfterSeconds ? e.retryAfterSeconds : null
+        );
     } finally {
         isLoading = false;
+        if (!document.hidden) {
+            scheduleNextPolling(nextDelay);
+        }
     }
 };
 
 const triggerImmediateRefresh = async () => {
-    if (isLoading) return;
+    if (isLoading) {
+        startPolling(BASE_POLLING_INTERVAL_MS);
+        return;
+    }
     await runPollingCycle();
 };
 
@@ -239,7 +299,7 @@ document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
         stopPolling();
     } else {
+        pollingFailures = 0;
         triggerImmediateRefresh();
-        startPolling();
     }
 });

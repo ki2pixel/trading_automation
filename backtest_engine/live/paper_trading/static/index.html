@@ -382,6 +382,8 @@
                     <input type="checkbox" id="panic-confirm-2"> I confirm the immediate liquidation.
                 </label>
             </div>
+
+            <p id="panic-error" class="modal-error" role="alert" style="display: none;"></p>
             
             <div class="modal-buttons mt-3">
                 <button class="btn-cancel" id="cancel-panic-btn">Cancel</button>
@@ -400,6 +402,9 @@
                     <input type="checkbox" id="resume-confirm"> I confirm that reconciliation is complete and trading may resume.
                 </label>
             </div>
+
+            <p id="resume-error" class="modal-error" role="alert" style="display: none;"></p>
+
             <div class="modal-buttons mt-3">
                 <button class="btn-cancel" id="cancel-resume-btn" type="button">Cancel</button>
                 <button class="btn-confirm-resume" id="execute-resume-btn" type="button" disabled>RESUME TRADING</button>

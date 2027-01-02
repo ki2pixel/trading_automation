@@ -66,7 +66,7 @@ def test_csrf_content_type_validation_and_audit_logging():
 
         with patch("logging.Logger.error") as mock_log_err:
             res = client.post(
-                "/api/strategy-configs",
+                "/api/configs",
                 headers={"X-CSRFToken": csrf_cookie, "Content-Type": "text/plain"},
                 content="some raw text"
             )
