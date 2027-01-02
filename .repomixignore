@@ -70,3 +70,4 @@ ressources/
 audit_bundles/
 configs/repomix/
 scripts/build_audit_bundles.sh
+scripts/build_frontend_audit_bundles.sh

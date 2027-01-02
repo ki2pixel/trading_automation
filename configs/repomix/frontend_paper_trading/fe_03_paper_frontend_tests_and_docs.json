@@ -1,0 +1,56 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "output": {
+    "filePath": "audit_bundles/fe_03_paper_frontend_tests_and_docs.xml",
+    "style": "xml",
+    "filePathStyle": "target-relative",
+    "parsableStyle": false,
+    "fileSummary": true,
+    "directoryStructure": true,
+    "includeFullDirectoryStructure": true,
+    "showLineNumbers": true,
+    "removeComments": false,
+    "removeEmptyLines": false,
+    "compress": false,
+    "topFilesLength": 15,
+    "tokenBudget": 150000,
+    "instructionFilePath": "configs/repomix/instructions/frontend_paper_trading_audit.md",
+    "git": {
+      "sortByChanges": true,
+      "includeDiffs": false,
+      "includeLogs": false
+    }
+  },
+  "include": [
+    "tests/conftest.py",
+    "tests/test_frontend_remediation.py",
+    "tests/test_paper_trading_auth.py",
+    "tests/test_transactions_api.py",
+    "tests/test_portfolio_performance.py",
+    "tests/test_paper_trading_reporting.py",
+    "tests/test_api_caching.py",
+    "tests/test_paper_trading_logging.py",
+    "tests/test_security_phase1.py",
+    "tests/test_phase2_security.py",
+    "tests/test_phase3_security.py",
+    "tests/test_p0_remediation.py",
+    "tests/test_p1_remediation.py",
+    "tests/test_p2_remediation.py",
+    "tests/test_keep_alive.py",
+    "tests/test_db_resilience.py",
+    "docs/live_and_paper_trading/README.md",
+    "docs/live_and_paper_trading/kill_switch.md"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": []
+  },
+  "security": {
+    "enableSecurityCheck": true
+  },
+  "tokenCount": {
+    "encoding": "o200k_base"
+  }
+}

@@ -1,5 +1,9 @@
 # Journal des Décisions
 
+## [2027-01-02 14:10:00] - Finalisation remédiation P3 frontend Paper Trading
+
+- **Décisions** : mapper `CRITICAL` vers le groupe `error` existant (`logs.js`) plutôt que multiplier une classe CSS et un filtre dédiés (`FE-17`) ; dans `login.js`, prioriser le message serveur `message || detail || error` avec fallback explicite `5xx` et vider systématiquement le champ mot de passe (`FE-18`) ; supprimer les doubles notifications via `isErrorStatusAlreadyNotified()`/`err.userNotified` pour `configs.js` tout en conservant le fallback local des statuts non notifiés par l'intercepteur (`404`/`409`/`502`), et laisser panic/resume afficher leurs erreurs dans les modales (`suppressErrorToast` déjà actif). Ajout de `tests/test_frontend_p3_js.py` (4 tests Node) et finalisation de l'audit frontend (P0–P3 terminées, 27/27 constats actifs remédiés ; `FE-03` réfuté).
+
 ## [2027-01-02 13:33:00] - Finalisation remédiation P2 frontend Paper Trading
 
 - **Décisions** : conservation de la fusion partielle serveur sur `PUT /api/configs/{id}` avec diff UI émettant `null` pour les clés supprimées (`FE-12`) ; typage `Decimal` strict dans `ConfigUpdate` (`MAX_CONFIG_AMOUNT`) et normalisation `_as_utc()` + `server_settings={"timezone": "UTC"}` + `tzdata>=2022.7` explicite (`FE-13`, `FE-03`/`tzdata`) ; alignement de la fenêtre graphique à `getCandles(limit=5000)` et mise à jour de l'assertion de clé Redis `candles:sap:5000` dans `tests/test_frontend_remediation.py` (`FE-11`) ; tooltip portail global accessible au clavier (`tooltip.js`, hors `overflow: auto`) (`FE-16`) ; remplacement du contrôle statique de sous-chaînes dans `test_portfolio_performance.py` par un test comportemental Node (`COV-05`).

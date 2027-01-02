@@ -1,0 +1,55 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "output": {
+    "filePath": "audit_bundles/fe_02_paper_api_and_security_contract.xml",
+    "style": "xml",
+    "filePathStyle": "target-relative",
+    "parsableStyle": false,
+    "fileSummary": true,
+    "directoryStructure": true,
+    "includeFullDirectoryStructure": true,
+    "showLineNumbers": true,
+    "removeComments": false,
+    "removeEmptyLines": false,
+    "compress": false,
+    "topFilesLength": 15,
+    "tokenBudget": 120000,
+    "instructionFilePath": "configs/repomix/instructions/frontend_paper_trading_audit.md",
+    "patterns": [
+      { "pattern": "backtest_engine/live/paper_trading/order_execution.py", "compress": true },
+      { "pattern": "backtest_engine/live/paper_trading/engine.py", "compress": true }
+    ],
+    "git": {
+      "sortByChanges": true,
+      "includeDiffs": false,
+      "includeLogs": false
+    }
+  },
+  "include": [
+    "run_paper_trader.py",
+    "backtest_engine/live/paper_trading/api.py",
+    "backtest_engine/live/paper_trading/reporting.py",
+    "backtest_engine/live/paper_trading/db_setup.py",
+    "backtest_engine/live/paper_trading/exceptions.py",
+    "backtest_engine/live/paper_trading/runtime.py",
+    "backtest_engine/live/utils.py",
+    "backtest_engine/live/kill_switch.py",
+    "backtest_engine/live/paper_trading/order_execution.py",
+    "backtest_engine/live/paper_trading/engine.py",
+    "configs/market_hours.json",
+    "AGENTS.md",
+    "Dockerfile"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": []
+  },
+  "security": {
+    "enableSecurityCheck": true
+  },
+  "tokenCount": {
+    "encoding": "o200k_base"
+  }
+}
